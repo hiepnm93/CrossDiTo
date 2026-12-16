@@ -1,8 +1,8 @@
 name: Companion release assets
 
-# When a companion-test-* release is published, build the X4 Pro firmware and
-# the Windows companion exe from the tagged commit, copy the Android APK from
-# the newest earlier companion release that has one, and attach all three.
+# When a companion-test-* release is published, build the X4 Pro firmware, the
+# Windows companion exe and the Android APK from the tagged commit, and attach
+# all three.
 on:
   release:
     types: [published]
@@ -61,8 +61,32 @@ jobs:
           path: windows-companion/dist/CrossDiTo-Companion.exe
           if-no-files-found: error
 
+  android:
+    if: startsWith(github.event.release.tag_name, 'companion-test-')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build debug APK
+        working-directory: android-companion
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleDebug
+          mkdir -p ../out
+          cp app/build/outputs/apk/debug/app-debug.apk ../out/CrossDiTo-Companion-debug.apk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android
+          path: out/CrossDiTo-Companion-debug.apk
+          if-no-files-found: error
+
   attach:
-    needs: [firmware, windows]
+    needs: [firmware, windows, android]
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
@@ -72,16 +96,5 @@ jobs:
         with:
           path: assets
           merge-multiple: true
-      - name: Copy the latest companion APK
-        run: |
-          set -euo pipefail
-          prev=$(gh release list -R "$GITHUB_REPOSITORY" --limit 50 --json tagName -q '.[].tagName' \
-            | grep '^companion-test-' | grep -vx "$TAG" | head -n 20)
-          for tag in $prev; do
-            if gh release download "$tag" -R "$GITHUB_REPOSITORY" -p '*.apk' -D assets 2>/dev/null; then
-              echo "APK copied from $tag"
-              break
-            fi
-          done
       - name: Attach assets to the release
         run: gh release upload "$TAG" assets/* -R "$GITHUB_REPOSITORY" --clobber

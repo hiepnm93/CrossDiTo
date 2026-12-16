@@ -35,6 +35,7 @@ class AutoSendService : Service() {
         private const val CHANNEL_ID = "auto_send"
         private const val NOTIF_ID = 1
         private const val INTERVAL_MS = 60_000L
+        private const val ACTION_STOP = "com.crossdito.companion.action.STOP_AUTO_SEND"
 
         var running = false
             private set
@@ -66,6 +67,18 @@ class AutoSendService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            // Stop from the notification: remember the choice so the app's
+            // checkbox and the next launch agree, then drop the link.
+            prefs().edit().putBoolean("auto_send", false).apply()
+            SyncLog.add("Auto-send stopped from the notification")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        return START_STICKY
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -133,6 +146,14 @@ class AutoSendService : Service() {
             .setContentTitle("CrossDiTo Companion")
             .setContentText(text)
             .setOngoing(true)
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "Stop",
+                PendingIntent.getService(
+                    this, 1, Intent(this, AutoSendService::class.java).setAction(ACTION_STOP),
+                    PendingIntent.FLAG_IMMUTABLE,
+                ),
+            )
             .setContentIntent(
                 PendingIntent.getActivity(
                     this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,

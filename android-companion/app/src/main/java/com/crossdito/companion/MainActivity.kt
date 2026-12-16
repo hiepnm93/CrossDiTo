@@ -176,6 +176,12 @@ class MainActivity : AppCompatActivity() {
         if (bleClient.isConnected() || bleClient.state == ConnectionState.Connecting ||
             bleClient.state == ConnectionState.DiscoveringServices
         ) {
+            if (autoSendCheck.isChecked) {
+                // Auto-send would reconnect within a minute; turning it off is
+                // the only way Disconnect leaves the X4 free for another device.
+                autoSendCheck.isChecked = false
+                SyncLog.add("Auto-send turned off so the X4 stays free for other devices")
+            }
             bleClient.disconnect()
             return
         }
@@ -319,6 +325,14 @@ class MainActivity : AppCompatActivity() {
         // Locale.US so the field never renders "27,5", which readDouble
         // would still accept but keeps the value copy-paste stable.
         if (deciC % 10 == 0) (deciC / 10).toString() else String.format(java.util.Locale.US, "%.1f", deciC / 10.0)
+
+    override fun onResume() {
+        super.onResume()
+        // The notification's Stop action can turn auto-send off while this
+        // screen is in the background.
+        val enabled = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("auto_send", false)
+        if (autoSendCheck.isChecked != enabled) autoSendCheck.isChecked = enabled
+    }
 
     override fun onPause() {
         super.onPause()
