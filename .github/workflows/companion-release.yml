@@ -1,0 +1,87 @@
+name: Companion release assets
+
+# When a companion-test-* release is published, build the X4 Pro firmware and
+# the Windows companion exe from the tagged commit, copy the Android APK from
+# the newest earlier companion release that has one, and attach all three.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  firmware:
+    if: startsWith(github.event.release.tag_name, 'companion-test-')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "latest"
+          enable-cache: true
+      - name: Cache PlatformIO packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: ${{ runner.os }}-platformio-x4-pro-${{ hashFiles('platformio.ini', 'platformio.local.example.ini') }}
+          restore-keys: |
+            ${{ runner.os }}-platformio-x4-pro-
+            ${{ runner.os }}-platformio-
+      - name: Install PlatformIO Core
+        run: uv pip install --system -U https://github.com/pioarduino/platformio-core/archive/refs/tags/v6.1.19.zip
+      - name: Build CrossDiTo for X4 Pro
+        run: |
+          set -euo pipefail
+          pio run -e x4-pro
+          mkdir -p out
+          cp .pio/build/x4-pro/CrossDiTo-*.bin out/CrossDiTo-x4-pro.bin
+      - uses: actions/upload-artifact@v7
+        with:
+          name: firmware
+          path: out/CrossDiTo-x4-pro.bin
+          if-no-files-found: error
+
+  windows:
+    if: startsWith(github.event.release.tag_name, 'companion-test-')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v6
+      - name: Build exe
+        run: windows-companion\build-exe.bat
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: windows-companion/dist/CrossDiTo-Companion.exe
+          if-no-files-found: error
+
+  attach:
+    needs: [firmware, windows]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Copy the latest companion APK
+        run: |
+          set -euo pipefail
+          prev=$(gh release list -R "$GITHUB_REPOSITORY" --limit 50 --json tagName -q '.[].tagName' \
+            | grep '^companion-test-' | grep -vx "$TAG" | head -n 20)
+          for tag in $prev; do
+            if gh release download "$tag" -R "$GITHUB_REPOSITORY" -p '*.apk' -D assets 2>/dev/null; then
+              echo "APK copied from $tag"
+              break
+            fi
+          done
+      - name: Attach assets to the release
+        run: gh release upload "$TAG" assets/* -R "$GITHUB_REPOSITORY" --clobber
