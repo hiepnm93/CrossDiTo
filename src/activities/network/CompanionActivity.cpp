@@ -34,8 +34,7 @@ void CompanionActivity::render(RenderLock&&) {
   } else {
     GUI.drawHeader(renderer, header, tr(STR_COMPANION_TITLE));
   }
-  renderer.drawCenteredText(UI_10_FONT_ID, pageHeight / 2, tr(STR_COMPANION_UNAVAILABLE), true,
-                            EpdFontFamily::BOLD);
+  renderer.drawCenteredText(UI_10_FONT_ID, pageHeight / 2, tr(STR_COMPANION_UNAVAILABLE), true, EpdFontFamily::BOLD);
   const auto labels = mappedInput.mapLabels(mappedInput.withBackArrow(tr(STR_BACK)), "", "", "");
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   renderer.displayBuffer();
@@ -247,9 +246,8 @@ void CompanionActivity::render(RenderLock&&) {
 
   // Fresh snapshot (condition or temperature moved)? Record receipt time for
   // the "Updated HH:MM" line so reconnects do not rewrite it silently.
-  if (hasWeather &&
-      (!hasUpdatedTime_ || weather.condition != lastRenderedCondition_ ||
-       weather.temperatureDeciC != lastRenderedTempDeciC_)) {
+  if (hasWeather && (!hasUpdatedTime_ || weather.condition != lastRenderedCondition_ ||
+                     weather.temperatureDeciC != lastRenderedTempDeciC_)) {
     uint16_t year;
     uint8_t month, day;
     if (halClock.getDateTime(year, month, day, updatedHour_, updatedMinute_)) {
@@ -357,8 +355,7 @@ void CompanionActivity::render(RenderLock&&) {
     }
     char statusBuf[48];
     snprintf(statusBuf, sizeof(statusBuf), "%s v%s",
-             connected ? tr(STR_COMPANION_CONNECTED) : tr(STR_COMPANION_DISCONNECTED),
-             companion::COMPANION_VERSION);
+             connected ? tr(STR_COMPANION_CONNECTED) : tr(STR_COMPANION_DISCONNECTED), companion::COMPANION_VERSION);
     renderer.drawCenteredText(UI_10_FONT_ID, rowY + rowStep, statusBuf, true);
   }
 
