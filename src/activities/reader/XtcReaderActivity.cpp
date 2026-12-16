@@ -375,8 +375,10 @@ void XtcReaderActivity::loop() {
   // Side buttons fire on press only when long-press action is OFF.
   const bool sideUsePress = SETTINGS.sideButtonLongPress == CrossPointSettings::SIDE_LONG_PRESS::SIDE_LONG_OFF;
 
-  const bool tiltNext = SETTINGS.tiltPageTurn && halTiltSensor.wasTiltedForward();
-  const bool tiltPrev = SETTINGS.tiltPageTurn && halTiltSensor.wasTiltedBack();
+  // Bluetooth page-turner commands take the tilt path (no long-press skips).
+  companion::CompanionState& companionState = companion::CompanionState::getInstance();
+  const bool tiltNext = (SETTINGS.tiltPageTurn && halTiltSensor.wasTiltedForward()) || companionState.takeRemoteNext();
+  const bool tiltPrev = (SETTINGS.tiltPageTurn && halTiltSensor.wasTiltedBack()) || companionState.takeRemotePrev();
   const bool sidePrev = sideUsePress ? mappedInput.wasPressed(MappedInputManager::Button::PageBack)
                                      : mappedInput.wasReleased(MappedInputManager::Button::PageBack);
   const bool sideNext = sideUsePress ? mappedInput.wasPressed(MappedInputManager::Button::PageForward)

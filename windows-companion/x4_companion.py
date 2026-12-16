@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Callable
 
 APP_NAME = "CrossDiTo Companion for Windows"
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.2.0"
 
 # ---------------------------------------------------------------------------
 # Companion protocol v1 (BLE) - mirror of android-companion CompanionProtocol.kt
@@ -47,6 +47,9 @@ APP_VERSION = "0.1.0"
 
 PROTOCOL_VERSION = 1
 TYPE_WEATHER = 0x01
+TYPE_REMOTE_CONTROL = 0x06
+REMOTE_NEXT_PAGE = 1
+REMOTE_PREV_PAGE = 2
 FRAME_HEADER_BYTES = 4
 MAX_PAYLOAD_BYTES = 480
 MAX_FRAME_BYTES = FRAME_HEADER_BYTES + MAX_PAYLOAD_BYTES
@@ -143,6 +146,13 @@ def encode_frame(msg_type: int, payload: bytes) -> bytes:
 
 def encode_weather_frame(data: WeatherData) -> bytes:
     return encode_frame(TYPE_WEATHER, encode_weather_payload(data))
+
+
+def encode_remote_frame(command: int) -> bytes:
+    """REMOTE_CONTROL frame: one command byte (1 = next page, 2 = previous page)."""
+    if command not in (REMOTE_NEXT_PAGE, REMOTE_PREV_PAGE):
+        raise ValueError(f"unknown remote command {command}")
+    return encode_frame(TYPE_REMOTE_CONTROL, bytes([command]))
 
 
 def chunk(frame: bytes, size: int = SAFE_CHUNK_SIZE) -> list[bytes]:
@@ -263,6 +273,9 @@ class BleLink:
     def send_weather(self, data: WeatherData, done: Callable[[bool, str], None]):
         self._submit(self._send(encode_weather_frame(data)), done)
 
+    def send_page_turn(self, command: int, done: Callable[[bool, str], None]):
+        self._submit(self._send(encode_remote_frame(command)), done)
+
     async def _connect(self, saved_address: str | None) -> str:
         from bleak import BleakClient, BleakScanner
 
@@ -275,13 +288,15 @@ class BleLink:
 
         target = await BleakScanner.find_device_by_filter(match, timeout=12.0)
         if target is None and saved_address:
-            # The reader advertises only while its Phone Companion screen is open;
-            # a saved address still helps when the scan misses the name.
+            # The reader advertises only while its Phone Companion screen is open, or
+            # while a book is open with Bluetooth Page Turn on; a saved address still
+            # helps when the scan misses the name.
             self._on_state("connecting", f"Scan found nothing, trying saved address {saved_address}...")
             target = saved_address
         if target is None:
             raise RuntimeError(
-                f"{DEVICE_NAME} not found. Open Home > Phone Companion on the reader and keep it near the PC."
+                f"{DEVICE_NAME} not found. Open Home > Phone Companion on the reader, or open a book with "
+                "Settings > Controls > Bluetooth Page Turn on, and keep it near the PC."
             )
 
         address = target if isinstance(target, str) else target.address
@@ -629,11 +644,23 @@ def run_gui() -> None:
     auto_var = tk.BooleanVar(value=bool(cfg.get("auto_send", False)))
     interval_var = tk.StringVar(value=str(cfg.get("auto_minutes", 1)))
 
-    ttk.Label(reader, text="Bluetooth (open Home > Phone Companion on the reader)").pack(anchor="w")
+    ttk.Label(
+        reader,
+        text="Bluetooth: open Home > Phone Companion on the reader, or open a book with "
+        "Settings > Controls > Bluetooth Page Turn on",
+    ).pack(anchor="w")
     ttk.Label(reader, textvariable=status_var, font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(6, 0))
     ttk.Label(reader, textvariable=address_var).pack(anchor="w")
     connect_btn = ttk.Button(reader, text="Connect")
     connect_btn.pack(anchor="w", pady=8)
+
+    page_row = ttk.Frame(reader)
+    page_row.pack(anchor="w", fill="x", pady=(0, 8))
+    prev_btn = ttk.Button(page_row, text="\u25c0 Previous page", command=lambda: page_turn(REMOTE_PREV_PAGE))
+    prev_btn.pack(side="left")
+    next_btn = ttk.Button(page_row, text="Next page \u25b6", command=lambda: page_turn(REMOTE_NEXT_PAGE))
+    next_btn.pack(side="left", padx=4)
+    ttk.Label(page_row, text="Keys: \u2190/\u2192 or Page Up/Page Down").pack(side="left", padx=8)
 
     auto_row = ttk.Frame(reader)
     auto_row.pack(anchor="w", fill="x")
@@ -686,6 +713,33 @@ def run_gui() -> None:
         ble.connect(cfg.get("ble_address"), done)
 
     connect_btn.configure(command=on_connect)
+
+    def page_turn(command: int) -> None:
+        if not ble.connected:
+            status_var.set("Connect to the reader first")
+            return
+        label = "Next page" if command == REMOTE_NEXT_PAGE else "Previous page"
+
+        def done(ok: bool, msg: str) -> None:
+            if not ok:
+                on_ui(lambda: log(f"{label} failed: {msg}"))
+
+        ble.send_page_turn(command, done)
+
+    def on_page_key(event, command: int):
+        # Keys type text in the Weather and USB fields, so only turn pages when
+        # the Reader tab is showing and no text field has focus.
+        if notebook.index(notebook.select()) != 0:
+            return None
+        if isinstance(event.widget, (tk.Entry, ttk.Entry, tk.Text, ttk.Spinbox, ttk.Combobox)):
+            return None
+        page_turn(command)
+        return "break"
+
+    for key in ("<Right>", "<Next>"):
+        root.bind(key, lambda e: on_page_key(e, REMOTE_NEXT_PAGE))
+    for key in ("<Left>", "<Prior>"):
+        root.bind(key, lambda e: on_page_key(e, REMOTE_PREV_PAGE))
 
     # ---- Weather tab ----
     weather = ttk.Frame(notebook, padding=10)

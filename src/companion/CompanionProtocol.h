@@ -21,11 +21,22 @@ constexpr size_t MAX_FRAME_BYTES = FRAME_HEADER_BYTES + MAX_PAYLOAD_BYTES;
 
 enum class MessageType : uint8_t {
   WEATHER = 0x01,
-  CALENDAR = 0x02,       // reserved, not implemented yet
-  NOTIFICATION = 0x03,   // reserved, not implemented yet
-  PHONE_BATTERY = 0x04,  // reserved, not implemented yet
-  CUSTOM_TEXT = 0x05,    // reserved, not implemented yet
+  CALENDAR = 0x02,        // reserved, not implemented yet
+  NOTIFICATION = 0x03,    // reserved, not implemented yet
+  PHONE_BATTERY = 0x04,   // reserved, not implemented yet
+  CUSTOM_TEXT = 0x05,     // reserved, not implemented yet
+  REMOTE_CONTROL = 0x06,  // page-turn commands from a phone or PC
 };
+
+// Highest message type the parser accepts; anything above is UNKNOWN_TYPE.
+constexpr uint8_t MESSAGE_TYPE_MAX = static_cast<uint8_t>(MessageType::REMOTE_CONTROL);
+
+// REMOTE_CONTROL payload: exactly one command byte.
+enum class RemoteCommand : uint8_t {
+  NEXT_PAGE = 1,
+  PREV_PAGE = 2,
+};
+constexpr size_t REMOTE_CONTROL_PAYLOAD_BYTES = 1;
 
 enum class WeatherCondition : uint8_t {
   CLEAR = 0,
@@ -42,12 +53,12 @@ constexpr uint8_t WEATHER_CONDITION_COUNT = 9;
 
 enum class ParseError : uint8_t {
   NONE = 0,
-  INCOMPLETE = 1,        // need more bytes to finish the frame
+  INCOMPLETE = 1,  // need more bytes to finish the frame
   BAD_VERSION = 2,
   UNKNOWN_TYPE = 3,
-  BAD_LENGTH = 4,        // declared length larger than the reassembly buffer
-  BAD_PAYLOAD = 5,       // payload failed field validation
-  OVERSIZE = 6,          // accumulated bytes exceed the maximum frame size
+  BAD_LENGTH = 4,   // declared length larger than the reassembly buffer
+  BAD_PAYLOAD = 5,  // payload failed field validation
+  OVERSIZE = 6,     // accumulated bytes exceed the maximum frame size
 };
 
 struct WeatherData {
@@ -113,8 +124,8 @@ class FrameParser {
   ParseError parseHeader();
 
   uint8_t buffer_[MAX_FRAME_BYTES] = {};
-  size_t buffered_ = 0;      // bytes currently in buffer_
-  size_t expectedLen_ = 0;   // full frame size from the header
+  size_t buffered_ = 0;     // bytes currently in buffer_
+  size_t expectedLen_ = 0;  // full frame size from the header
   bool headerSeen_ = false;
   bool frameReady_ = false;
   MessageType frameType_ = MessageType::WEATHER;
@@ -124,6 +135,14 @@ class FrameParser {
 // Validate a WEATHER payload and fill out. Returns BAD_PAYLOAD for any field
 // violation (condition enum, length, humidity range); out is untouched then.
 ParseError decodeWeather(const uint8_t* payload, size_t length, WeatherData& out);
+
+// Validate a REMOTE_CONTROL payload. Returns BAD_PAYLOAD for a wrong length
+// or an unknown command byte; out is untouched then.
+ParseError decodeRemoteCommand(const uint8_t* payload, size_t length, RemoteCommand& out);
+
+// Encode a REMOTE_CONTROL payload (1 byte). Returns 1, or 0 if outCap is too
+// small.
+size_t encodeRemoteCommand(RemoteCommand command, uint8_t* out, size_t outCap);
 
 // Encode a WEATHER payload (Android mirror of decodeWeather).
 // Returns the encoded payload length, or 0 if the data cannot be encoded.

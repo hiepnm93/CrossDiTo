@@ -775,6 +775,8 @@ inline const std::vector<SettingInfo>& getBaseSettingsList() {
                           "previousPageGesture", StrId::STR_CAT_CONTROLS));
     add(SettingInfo::Toggle(StrId::STR_TAP_HIDE_STATUS_BAR, &CrossPointSettings::tapToHideStatusBar,
                             "tapToHideStatusBar", StrId::STR_CAT_CONTROLS));
+    add(SettingInfo::Toggle(StrId::STR_BLUETOOTH_PAGE_TURN, &CrossPointSettings::bluetoothPageTurn, "bluetoothPageTurn",
+                            StrId::STR_CAT_CONTROLS));
 
     // --- System ---
     add(SettingInfo::String(StrId::STR_DEVICE_NAME, SETTINGS.deviceName, sizeof(SETTINGS.deviceName), "deviceName",

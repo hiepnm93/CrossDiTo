@@ -5,7 +5,7 @@ One window, three tabs:
 
 | Tab | Link | What it does | Reader must be on |
 | --- | --- | --- | --- |
-| Reader | Bluetooth LE | Connect to `CrossDiTo-X4`, show link status, sync log, auto-send weather every N minutes | Home → Phone Companion |
+| Reader | Bluetooth LE | Connect to `CrossDiTo-X4`, turn pages (Previous/Next buttons, arrow keys), show link status, sync log, auto-send weather every N minutes | Home → Phone Companion, or a book open with Bluetooth Page Turn on |
 | Weather | Bluetooth LE | Fetch weather from Open-Meteo (no API key), edit values, **Send to X4** | Home → Phone Companion |
 | USB | USB cable (COM port) | Device status, browse the SD card, upload books, download, delete, new folder, screenshot | Home screen (screenshot works on any screen) |
 
@@ -53,5 +53,7 @@ and run the USB client against a fake reader.
 - USB: close any serial monitor (PlatformIO, the web flasher) first; only one
   program can hold the COM port. File commands answer `ERR:not_on_home`
   unless the reader is on its Home screen.
-- Page turning and other reader controls are not in the firmware protocol
-  yet, so this app cannot send them.
+- Page turning needs firmware built from this branch or later. On the reader,
+  turn on Settings > Controls > Bluetooth Page Turn, open a book, then press
+  Connect here. Use the Previous/Next buttons on the Reader tab, or the
+  arrow and Page Up/Page Down keys while the Reader tab is showing.

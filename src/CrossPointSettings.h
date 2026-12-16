@@ -604,6 +604,10 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // Tilt-based page turning on devices with a supported IMU (X3 and Sticky).
   uint8_t tiltPageTurn = TILT_OFF;
   uint8_t tiltPageTurnDirection = TILT_LEFT_RIGHT;
+  // Bluetooth page turner: while a book is open, the companion BLE service
+  // advertises so a phone or PC can send next/prev page commands. Off by
+  // default because the radio costs battery while reading.
+  uint8_t bluetoothPageTurn = 0;
   // Frontlight quick-panel state (boards with FREEINK_CAP_FRONTLIGHT, e.g. X4
   // Pro). Applied at boot, edited only from the frontlight panel; persisted as
   // category-less entries so they stay out of the Settings screen. Writes are

@@ -100,6 +100,9 @@ inline esp_sleep_wakeup_cause_t esp_sleep_get_wakeup_cause() { return ESP_SLEEP_
 #include "activities/settings/KOReaderSettingsActivity.h"
 #include "activities/settings/OtaUpdateActivity.h"
 #include "activities/settings/SdFirmwareUpdateActivity.h"
+#include "companion/CompanionService.h"
+#include "companion/CompanionState.h"
+#include "companion/ReaderRemote.h"
 #include "components/UITheme.h"
 #include "components/icons/tablerFilledIcons.h"
 #include "fontIds.h"
@@ -1075,6 +1078,9 @@ void enterDeepSleep(bool fromTimeout) {
   // a WiFi activity would otherwise silentRestart() here and reboot instead.
   deepSleepInProgress = true;
   activityManager.goToSleep(fromTimeout);
+  // The Bluetooth page turner may still own the radio; shut it down before
+  // the chip sleeps (no-op when BLE is already off).
+  companion::CompanionService::stop();
 
   if (isQuickResumeSleep) {
     saveSleepFrameBuffer();
@@ -1609,6 +1615,8 @@ void loop() {
     halTiltSensor.update(SETTINGS.tiltPageTurn, SETTINGS.tiltPageTurnDirection, SETTINGS.orientation,
                          activityManager.isReaderActivity());
   }
+  companion::updateReaderRemote(SETTINGS.bluetoothPageTurn != 0, activityManager.isReaderActivity(),
+                                buttonShortcutController.isQuickLocked());
 
   renderer.setFadingFix(SETTINGS.fadingFix);
 
@@ -1636,7 +1644,8 @@ void loop() {
 #if CROSSINK_APP_CAP_TOUCH
                                  || gpio.wasTouchActivity()
 #endif
-                                 || halTiltSensor.hadActivity();
+                                 || halTiltSensor.hadActivity() ||
+                                 companion::CompanionState::getInstance().takeRemoteActivity();
 
   // Check for any user activity (button press or release) or active background work
   static unsigned long lastActivityTime = millis();

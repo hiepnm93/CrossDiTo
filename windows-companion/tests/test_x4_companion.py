@@ -272,3 +272,13 @@ def test_remote_join():
 def test_esp_rom_crc_matches_zlib_for_check_vector():
     # esp_rom_crc32_le(0, "123456789", 9) is the standard CRC-32 check value.
     assert zlib.crc32(b"123456789") == 0xCBF43926
+
+
+def test_remote_frames_match_firmware_vector():
+    assert x4.encode_remote_frame(x4.REMOTE_NEXT_PAGE) == bytes.fromhex("0106000101")
+    assert x4.encode_remote_frame(x4.REMOTE_PREV_PAGE) == bytes.fromhex("0106000102")
+
+
+def test_remote_frame_rejects_unknown_command():
+    with pytest.raises(ValueError):
+        x4.encode_remote_frame(3)

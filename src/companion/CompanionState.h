@@ -81,6 +81,37 @@ class CompanionState {
     }
   }
 
+  // Remote page turns. The BLE task queues them; the reader consumes them on
+  // its next loop, like tilt events. The queue is a signed net count (positive
+  // = forward) capped at REMOTE_QUEUE_MAX, so a burst of taps while a page is
+  // rendering never turns more than a few pages, and prev + next cancel out.
+  static constexpr int REMOTE_QUEUE_MAX = 3;
+
+  void queueRemoteCommand(RemoteCommand command) {
+    const int step = command == RemoteCommand::NEXT_PAGE ? 1 : -1;
+    int current = remotePending_.load();
+    int next = 0;
+    do {
+      next = current + step;
+      if (next > REMOTE_QUEUE_MAX) next = REMOTE_QUEUE_MAX;
+      if (next < -REMOTE_QUEUE_MAX) next = -REMOTE_QUEUE_MAX;
+    } while (!remotePending_.compare_exchange_weak(current, next));
+    remoteActivity_.store(true);
+  }
+
+  // Consumes one queued forward turn. Returns false when none is pending.
+  bool takeRemoteNext() { return takeRemote(1); }
+  // Consumes one queued backward turn. Returns false when none is pending.
+  bool takeRemotePrev() { return takeRemote(-1); }
+
+  // Drops queued turns (outside the reader, or while quick-locked), so taps
+  // sent on another screen never flip pages later.
+  void clearRemoteCommands() { remotePending_.store(0); }
+
+  // Non-consuming for the queue: true once after any remote command arrived,
+  // so the main loop can reset the auto-sleep timer.
+  bool takeRemoteActivity() { return remoteActivity_.exchange(false); }
+
   ParseError getLastError() const {
     if (mutex_ == nullptr) return ParseError::NONE;
     ParseError error = ParseError::NONE;
@@ -96,8 +127,20 @@ class CompanionState {
   // Static singleton; never destroyed.
   ~CompanionState() = default;
 
+  bool takeRemote(int direction) {
+    int current = remotePending_.load();
+    while (direction > 0 ? current > 0 : current < 0) {
+      if (remotePending_.compare_exchange_weak(current, current - direction)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   SemaphoreHandle_t mutex_ = nullptr;
   std::atomic<uint32_t> revision_{0};
+  std::atomic<int> remotePending_{0};
+  std::atomic<bool> remoteActivity_{false};
   bool connected_ = false;
   bool hasWeather_ = false;
   ParseError lastError_ = ParseError::NONE;

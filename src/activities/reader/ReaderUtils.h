@@ -11,6 +11,7 @@
 #include "GlobalActions.h"
 #include "MappedInputManager.h"
 #include "ReaderStatusBarTapTarget.h"
+#include "companion/CompanionState.h"
 #include "components/UITheme.h"
 
 namespace ReaderUtils {
@@ -206,8 +207,11 @@ inline PageTurnResult detectPageTurn(const MappedInputManager& input) {
   // Side buttons fire on press only when long-press action is OFF (nothing to detect).
   const bool sideUsePress = SETTINGS.sideButtonLongPress == CrossPointSettings::SIDE_LONG_PRESS::SIDE_LONG_OFF;
 
-  const bool tiltNext = SETTINGS.tiltPageTurn && halTiltSensor.wasTiltedForward();
-  const bool tiltPrev = SETTINGS.tiltPageTurn && halTiltSensor.wasTiltedBack();
+  // Bluetooth page-turner commands count as tilt turns: they are not button
+  // holds, so a stale physical hold time must not turn them into chapter skips.
+  companion::CompanionState& companionState = companion::CompanionState::getInstance();
+  const bool tiltNext = (SETTINGS.tiltPageTurn && halTiltSensor.wasTiltedForward()) || companionState.takeRemoteNext();
+  const bool tiltPrev = (SETTINGS.tiltPageTurn && halTiltSensor.wasTiltedBack()) || companionState.takeRemotePrev();
   const bool sidePrev = sideUsePress ? input.wasPressed(MappedInputManager::Button::PageBack)
                                      : input.wasReleased(MappedInputManager::Button::PageBack);
   const bool sideNext = sideUsePress ? input.wasPressed(MappedInputManager::Button::PageForward)

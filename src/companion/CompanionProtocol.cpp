@@ -12,9 +12,7 @@ void putU16(uint8_t* out, uint16_t v) {
   out[1] = static_cast<uint8_t>(v);
 }
 
-uint16_t getU16(const uint8_t* in) {
-  return static_cast<uint16_t>((static_cast<uint16_t>(in[0]) << 8) | in[1]);
-}
+uint16_t getU16(const uint8_t* in) { return static_cast<uint16_t>((static_cast<uint16_t>(in[0]) << 8) | in[1]); }
 
 void putU32(uint8_t* out, uint32_t v) {
   out[0] = static_cast<uint8_t>(v >> 24);
@@ -95,8 +93,7 @@ ParseError FrameParser::parseHeader() {
     return ParseError::BAD_VERSION;
   }
   const uint8_t typeByte = buffer_[1];
-  if (typeByte < static_cast<uint8_t>(MessageType::WEATHER) ||
-      typeByte > static_cast<uint8_t>(MessageType::CUSTOM_TEXT)) {
+  if (typeByte < static_cast<uint8_t>(MessageType::WEATHER) || typeByte > MESSAGE_TYPE_MAX) {
     return ParseError::UNKNOWN_TYPE;
   }
   const uint16_t payloadLen = getU16(buffer_ + 2);
@@ -232,6 +229,27 @@ ParseError decodeWeather(const uint8_t* payload, size_t length, WeatherData& out
   data.locationLen = useLen;
   out = data;
   return ParseError::NONE;
+}
+
+ParseError decodeRemoteCommand(const uint8_t* payload, size_t length, RemoteCommand& out) {
+  if (payload == nullptr || length != REMOTE_CONTROL_PAYLOAD_BYTES) {
+    return ParseError::BAD_PAYLOAD;
+  }
+  const uint8_t command = payload[0];
+  if (command != static_cast<uint8_t>(RemoteCommand::NEXT_PAGE) &&
+      command != static_cast<uint8_t>(RemoteCommand::PREV_PAGE)) {
+    return ParseError::BAD_PAYLOAD;
+  }
+  out = static_cast<RemoteCommand>(command);
+  return ParseError::NONE;
+}
+
+size_t encodeRemoteCommand(RemoteCommand command, uint8_t* out, size_t outCap) {
+  if (out == nullptr || outCap < REMOTE_CONTROL_PAYLOAD_BYTES) {
+    return 0;
+  }
+  out[0] = static_cast<uint8_t>(command);
+  return REMOTE_CONTROL_PAYLOAD_BYTES;
 }
 
 size_t encodeWeather(const WeatherData& in, uint8_t* out, size_t outCap) {

@@ -141,8 +141,7 @@ TEST(CompanionProtocol, PayloadLengthMismatchIsBadPayload) {
   const size_t payloadLen = encodeWeather(original, payload.data(), payload.size());
   // Declare a longer payload than location plus the trailing wind byte account for.
   std::vector<uint8_t> frame(MAX_FRAME_BYTES);
-  const size_t frameLen = encodeFrame(MessageType::WEATHER, payload.data(), payloadLen + 1, frame.data(),
-                                      frame.size());
+  const size_t frameLen = encodeFrame(MessageType::WEATHER, payload.data(), payloadLen + 1, frame.data(), frame.size());
   ASSERT_GT(frameLen, 0u);
 
   WeatherData decoded;
@@ -236,4 +235,49 @@ TEST(CompanionProtocol, OversizePayloadFrameIsRefused) {
   std::vector<uint8_t> payload(MAX_PAYLOAD_BYTES + 1, 0x41);
   std::vector<uint8_t> frame(MAX_FRAME_BYTES + 16);
   EXPECT_EQ(encodeFrame(MessageType::WEATHER, payload.data(), payload.size(), frame.data(), frame.size()), 0u);
+}
+
+TEST(CompanionProtocol, RemoteCommandFrameMatchesDocVector) {
+  uint8_t payload[REMOTE_CONTROL_PAYLOAD_BYTES] = {};
+  ASSERT_EQ(encodeRemoteCommand(RemoteCommand::NEXT_PAGE, payload, sizeof(payload)), 1u);
+  uint8_t frame[MAX_FRAME_BYTES] = {};
+  const size_t frameLen = encodeFrame(MessageType::REMOTE_CONTROL, payload, 1, frame, sizeof(frame));
+  ASSERT_EQ(frameLen, 5u);
+  const uint8_t expected[] = {0x01, 0x06, 0x00, 0x01, 0x01};
+  EXPECT_EQ(memcmp(frame, expected, sizeof(expected)), 0);
+
+  FrameParser parser;
+  EXPECT_EQ(parser.feed(frame, frameLen), ParseError::NONE);
+  ASSERT_TRUE(parser.hasFrame());
+  EXPECT_EQ(parser.frameType(), MessageType::REMOTE_CONTROL);
+  RemoteCommand command = RemoteCommand::PREV_PAGE;
+  EXPECT_EQ(decodeRemoteCommand(parser.framePayload(), parser.framePayloadLen(), command), ParseError::NONE);
+  EXPECT_EQ(command, RemoteCommand::NEXT_PAGE);
+}
+
+TEST(CompanionProtocol, RemoteCommandPrevDecodes) {
+  const uint8_t payload[] = {0x02};
+  RemoteCommand command = RemoteCommand::NEXT_PAGE;
+  EXPECT_EQ(decodeRemoteCommand(payload, sizeof(payload), command), ParseError::NONE);
+  EXPECT_EQ(command, RemoteCommand::PREV_PAGE);
+}
+
+TEST(CompanionProtocol, RemoteCommandRejectsBadPayload) {
+  RemoteCommand command = RemoteCommand::NEXT_PAGE;
+  const uint8_t unknown[] = {0x03};
+  EXPECT_EQ(decodeRemoteCommand(unknown, sizeof(unknown), command), ParseError::BAD_PAYLOAD);
+  const uint8_t zero[] = {0x00};
+  EXPECT_EQ(decodeRemoteCommand(zero, sizeof(zero), command), ParseError::BAD_PAYLOAD);
+  const uint8_t tooLong[] = {0x01, 0x01};
+  EXPECT_EQ(decodeRemoteCommand(tooLong, sizeof(tooLong), command), ParseError::BAD_PAYLOAD);
+  EXPECT_EQ(decodeRemoteCommand(nullptr, 0, command), ParseError::BAD_PAYLOAD);
+  // out is untouched on failure.
+  EXPECT_EQ(command, RemoteCommand::NEXT_PAGE);
+}
+
+TEST(CompanionProtocol, TypeAboveRemoteControlIsUnknown) {
+  const uint8_t frame[] = {PROTOCOL_VERSION, 0x07, 0x00, 0x01, 0x01};
+  FrameParser parser;
+  EXPECT_EQ(parser.feed(frame, sizeof(frame)), ParseError::UNKNOWN_TYPE);
+  EXPECT_FALSE(parser.hasFrame());
 }

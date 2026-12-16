@@ -82,7 +82,17 @@ class DataCharCallbacks : public NimBLECharacteristicCallbacks {
     }
 
     WeatherData weather;
-    if (parser.frameType() == MessageType::WEATHER) {
+    RemoteCommand command = RemoteCommand::NEXT_PAGE;
+    if (parser.frameType() == MessageType::REMOTE_CONTROL) {
+      const ParseError decodeResult = decodeRemoteCommand(parser.framePayload(), parser.framePayloadLen(), command);
+      if (decodeResult == ParseError::NONE) {
+        state.queueRemoteCommand(command);
+        LOG_DBG(LOG_TAG, "remote command %u", static_cast<unsigned>(command));
+      } else {
+        state.setLastError(decodeResult);
+        LOG_ERR(LOG_TAG, "remote payload rejected: %d", static_cast<int>(decodeResult));
+      }
+    } else if (parser.frameType() == MessageType::WEATHER) {
       const ParseError decodeResult = decodeWeather(parser.framePayload(), parser.framePayloadLen(), weather);
       if (decodeResult == ParseError::NONE) {
         state.setWeather(weather);
@@ -134,8 +144,7 @@ bool CompanionService::start() {
   dataChar = service->createCharacteristic(DATA_CHAR_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
   dataChar->setCallbacks(&dataCharCallbacks);
 
-  statusChar =
-      service->createCharacteristic(STATUS_CHAR_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+  statusChar = service->createCharacteristic(STATUS_CHAR_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
   publishStatus();
 
   if (!service->start()) {

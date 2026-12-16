@@ -20,8 +20,14 @@ Both sides MUST follow this document.
 | X4 Pro (CrossDiTo) | Peripheral | Server |
 | Android phone | Central | Client |
 
-The X4 Pro only advertises while the **Phone Companion** screen is open
+The X4 Pro advertises while the **Phone Companion** screen is open
 (Home → Phone Companion). Leaving the screen stops BLE entirely.
+
+It also advertises while a book is open when **Settings → Controls →
+Bluetooth Page Turn** is on (off by default). In that mode only
+`REMOTE_CONTROL` frames have a visible effect; BLE stops again when the book
+is closed or the device sleeps. A Windows client lives in
+`windows-companion/`.
 
 ## GATT layout
 
@@ -90,6 +96,7 @@ negotiated ATT MTU without checking it.
 | `0x03` | `NOTIFICATION` | reserved |
 | `0x04` | `PHONE_BATTERY` | reserved |
 | `0x05` | `CUSTOM_TEXT` | reserved |
+| `0x06` | `REMOTE_CONTROL` | implemented (v1) |
 
 Reserved types are skipped by the receiver and reported as error `3` on the
 STATUS characteristic. Future protocol versions must keep type numbering
@@ -151,6 +158,26 @@ The receiver never trusts the payload:
 the device-local receipt time (from its RTC) on the "Updated" line and does
 not interpret timezones; the field exists so future widgets can reason about
 freshness.
+
+## REMOTE_CONTROL payload (type `0x06`)
+
+Exactly one byte:
+
+| Value | Command |
+| --- | --- |
+| `1` | `NEXT_PAGE` |
+| `2` | `PREV_PAGE` |
+
+Any other value, or a payload that is not exactly one byte, is rejected with
+error `5` (`BAD_PAYLOAD`). The reader queues commands as a net count capped at
+3 in either direction, so taps sent while a page is still rendering turn at
+most three pages and a previous + next pair cancels out. Commands count as
+user activity for the auto-sleep timer. They are only acted on inside a
+reader (EPUB, TXT, XTC); queued commands are dropped on any other screen and
+while Quick Lock is on. Remote turns never trigger the long-press chapter
+skip.
+
+Frames: next page `01 06 00 01 01`, previous page `01 06 00 01 02`.
 
 ## Example
 
