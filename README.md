@@ -1,12 +1,22 @@
 # CrossDiTo
 
-> **A focused Xteink X4 Pro firmware fork of [CrossInk 1.5](https://github.com/uxjulia/CrossInk), itself based on [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader).** CrossDiTo prioritizes reliable reading, responsive navigation, restrained power use, and clear typography.
+> **A focused Xteink X4 Pro firmware fork of [CrossInk 2.0](https://github.com/uxjulia/CrossInk), itself based on [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader).** CrossDiTo prioritizes reliable reading, responsive navigation, restrained power use, and clear typography.
 
 ### Supported Device
 
 - Xteink X4 Pro
 
 The current hardware-verified release is [CrossDiTo 1.5.1](./docs/releases/v1.5.1.md), based on CrossInk 1.5.0. The complete project history is in [CHANGELOG.md](./CHANGELOG.md).
+
+### CrossInk 2.0 base
+
+`main` now tracks CrossInk 2.0.0. The merge keeps the CrossDiTo X4 Pro work on top of it:
+
+- Phone Companion and the Bluetooth page turner (see below).
+- CrossDiTo naming in the version label, web portal, hotspot (`CrossDiTo-Reader`), OTA asset names and HTTP user agent.
+- X4 Pro automatic light sleep and EXT1 button/touch wake, now alongside CrossInk's input wake.
+
+CrossInk 2.0 replaced the EPUB reader menu with a new drawer, so **Return to Previous Reading Position** is not available in this build yet. The 2.0-based firmware has passed the build and the companion tests but has not been verified on hardware yet.
 
 ## What's different in this fork
 
@@ -118,7 +128,11 @@ Visit [https://www.crossink.dev](https://www.crossink.dev) for more user guides 
 
 ### Phone Companion (experimental)
 
-An Android app can push weather (manual values or [Open-Meteo](https://open-meteo.com) data) to the X4 Pro over Bluetooth LE. BLE runs **only** while the Phone Companion screen is open; normal reading is unaffected.
+An Android app and a Windows app can push weather (manual values or [Open-Meteo](https://open-meteo.com) data) to the X4 Pro over Bluetooth LE, and turn pages while a book is open. BLE runs only while the Phone Companion screen is open, or while reading with **Settings → Controls → Bluetooth Page Turn** on; otherwise normal reading is unaffected.
+
+- **Android:** `android-companion/`, APK attached to each `companion-test-*` release.
+- **Windows:** `windows-companion/` ([README](./windows-companion/README.md)), `.exe` attached to each `companion-test-*` release. It sends weather, turns pages, and reconnects by itself when the reader drops the link.
+- Only one device can be connected at a time. Disconnect the phone before connecting the PC.
 
 1. On the X4 Pro, open **Home → Phone Companion**. The reader advertises as `CrossDiTo-X4` and waits.
 2. Install the companion APK (`android-companion/app/build/outputs/apk/debug/app-debug.apk`, or the APK attached to the release) on your phone and open it.
@@ -176,6 +190,7 @@ See [Testing and Debugging](./docs/development/testing-debugging.md) for serial 
 - `freeink-sdk/` - the exact vendored hardware SDK snapshot used by the verified X4 Pro release; it contains display, input, storage, frontlight, and battery support
 - `web/` - web portal sources (`templates/`, `pages/`, `assets/`); compiled by `scripts/build_web.py` into `src/network/html/*.generated.h`
 - `android-companion/` - the optional Android BLE companion app (Kotlin; `./gradlew assembleDebug`)
+- `windows-companion/` - the optional Windows BLE companion app (Python/Tkinter; `build-exe.bat`)
 - `docs/` - user and developer documentation, published via the `site/` Astro site
 - `site/` - Astro project that builds `docs/` into the CrossDiTo documentation website
 - `test/` - unit tests and EPUB test fixtures
