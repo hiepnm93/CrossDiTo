@@ -123,7 +123,7 @@ class CompanionState {
   }
 
  private:
-  CompanionState() { mutex_ = xSemaphoreCreateMutex(); }
+  CompanionState() : mutex_(xSemaphoreCreateMutex()) {}
   // Static singleton; never destroyed.
   ~CompanionState() = default;
 

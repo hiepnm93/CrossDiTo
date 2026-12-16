@@ -75,6 +75,7 @@ bool FontInstaller::validateCpfontFile(const char* path) {
     return HalScalableFont::inspectFile(path, info);
   }
 #endif
+  // cppcheck-suppress knownConditionTrueFalse
   if (scalable || memcmp(magic, "CPFONT\0\0", CPFONT_MAGIC_LEN) != 0) {
     LOG_ERR("FONT", "Bad magic in: %s", path);
     return false;
