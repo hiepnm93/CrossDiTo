@@ -4,6 +4,7 @@
 #   "bleak>=0.22",
 #   "pyserial>=3.5",
 #   "pillow>=10",
+#   "pystray>=0.19; sys_platform == 'win32'",
 # ]
 # ///
 """CrossDiTo Companion for Windows.
@@ -40,7 +41,7 @@ from pathlib import Path
 from typing import Callable
 
 APP_NAME = "CrossDiTo Companion for Windows"
-APP_VERSION = "0.2.2"
+APP_VERSION = "0.3.0"
 
 # ---------------------------------------------------------------------------
 # Companion protocol v1 (BLE) - mirror of android-companion CompanionProtocol.kt
@@ -662,6 +663,268 @@ def remote_join(folder: str, name: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Global hotkeys (Win32 RegisterHotKey) and tray icon
+# ---------------------------------------------------------------------------
+
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+MOD_WIN = 0x0008
+MOD_NOREPEAT = 0x4000
+WM_HOTKEY = 0x0312
+WM_QUIT = 0x0012
+
+HOTKEY_NEXT_ID = 1
+HOTKEY_PREV_ID = 2
+DEFAULT_HOTKEY_NEXT = "Ctrl+Alt+Right"
+DEFAULT_HOTKEY_PREV = "Ctrl+Alt+Left"
+
+# Canonical modifier names in display order, with their RegisterHotKey flags.
+HOTKEY_MODIFIERS: list[tuple[str, int]] = [
+    ("Ctrl", MOD_CONTROL),
+    ("Alt", MOD_ALT),
+    ("Shift", MOD_SHIFT),
+    ("Win", MOD_WIN),
+]
+_MODIFIER_ALIASES = {
+    "ctrl": "Ctrl",
+    "control": "Ctrl",
+    "alt": "Alt",
+    "shift": "Shift",
+    "win": "Win",
+    "windows": "Win",
+    "super": "Win",
+}
+
+
+def _build_hotkey_keys() -> dict[str, int]:
+    keys: dict[str, int] = {}
+    for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789":
+        keys[c] = ord(c)
+    for n in range(1, 25):
+        keys[f"F{n}"] = 0x6F + n
+    for n in range(10):
+        keys[f"Numpad{n}"] = 0x60 + n
+    keys.update(
+        {
+            "Space": 0x20,
+            "PageUp": 0x21,
+            "PageDown": 0x22,
+            "End": 0x23,
+            "Home": 0x24,
+            "Left": 0x25,
+            "Up": 0x26,
+            "Right": 0x27,
+            "Down": 0x28,
+            "Insert": 0x2D,
+            "Delete": 0x2E,
+            "Enter": 0x0D,
+            "BrowserBack": 0xA6,
+            "BrowserForward": 0xA7,
+            "VolumeDown": 0xAE,
+            "VolumeUp": 0xAF,
+            "MediaNext": 0xB0,
+            "MediaPrev": 0xB1,
+            "MediaPlayPause": 0xB3,
+        }
+    )
+    return keys
+
+
+HOTKEY_KEYS = _build_hotkey_keys()
+_HOTKEY_KEYS_LOWER = {name.lower(): name for name in HOTKEY_KEYS}
+# Keys that are safe to grab without a modifier: nobody types with them.
+_BARE_KEY_OK = {name for name in HOTKEY_KEYS if re.fullmatch(r"F\d+", name)} | {
+    "BrowserBack",
+    "BrowserForward",
+    "VolumeDown",
+    "VolumeUp",
+    "MediaNext",
+    "MediaPrev",
+    "MediaPlayPause",
+}
+
+# tkinter keysym -> hotkey key name, for recording a shortcut in the app.
+_KEYSYM_NAMES = {
+    "Prior": "PageUp",
+    "Next": "PageDown",
+    "space": "Space",
+    "Return": "Enter",
+    "KP_Enter": "Enter",
+    "XF86AudioNext": "MediaNext",
+    "XF86AudioPrev": "MediaPrev",
+    "XF86AudioPlay": "MediaPlayPause",
+    "XF86AudioLowerVolume": "VolumeDown",
+    "XF86AudioRaiseVolume": "VolumeUp",
+    "XF86Back": "BrowserBack",
+    "XF86Forward": "BrowserForward",
+}
+MODIFIER_KEYSYMS = {
+    "Control_L": "Ctrl",
+    "Control_R": "Ctrl",
+    "Alt_L": "Alt",
+    "Alt_R": "Alt",
+    "Shift_L": "Shift",
+    "Shift_R": "Shift",
+    "Win_L": "Win",
+    "Win_R": "Win",
+    "Super_L": "Win",
+    "Super_R": "Win",
+}
+
+
+@dataclass(frozen=True)
+class Hotkey:
+    modifiers: int
+    vk: int
+    text: str
+
+
+def format_hotkey(modifier_names: set[str] | list[str], key: str) -> str:
+    names = set(modifier_names)
+    parts = [name for name, _flag in HOTKEY_MODIFIERS if name in names]
+    return "+".join(parts + [key])
+
+
+def parse_hotkey(text: str) -> Hotkey:
+    """Parse "Ctrl+Alt+Right" into RegisterHotKey arguments.
+
+    Raises ValueError with a user-facing message when the text is not usable.
+    """
+    parts = [p.strip() for p in text.replace(" ", "").split("+")]
+    if not text.strip() or any(not p for p in parts):
+        raise ValueError("Type a shortcut like Ctrl+Alt+Right")
+    modifiers: set[str] = set()
+    key: str | None = None
+    for part in parts:
+        mod = _MODIFIER_ALIASES.get(part.lower())
+        if mod is not None:
+            modifiers.add(mod)
+            continue
+        name = _HOTKEY_KEYS_LOWER.get(part.lower())
+        if name is None:
+            raise ValueError(f"Unknown key: {part}")
+        if key is not None:
+            raise ValueError("Use one key plus Ctrl, Alt, Shift or Win")
+        key = name
+    if key is None:
+        raise ValueError("Add a key after the modifiers, like Ctrl+Alt+Right")
+    if not modifiers and key not in _BARE_KEY_OK:
+        raise ValueError(f"{key} alone would block normal typing; add Ctrl, Alt, Shift or Win")
+    flags = 0
+    for name, flag in HOTKEY_MODIFIERS:
+        if name in modifiers:
+            flags |= flag
+    return Hotkey(flags, HOTKEY_KEYS[key], format_hotkey(modifiers, key))
+
+
+def keysym_to_key_name(keysym: str) -> str | None:
+    """Map a tkinter keysym to a hotkey key name, or None when unsupported."""
+    if keysym in _KEYSYM_NAMES:
+        return _KEYSYM_NAMES[keysym]
+    if len(keysym) == 1 and keysym.isascii() and keysym.isalnum():
+        return keysym.upper()
+    if keysym.startswith("KP_") and keysym[3:].isdigit():
+        return f"Numpad{keysym[3:]}"
+    return _HOTKEY_KEYS_LOWER.get(keysym.lower())
+
+
+class GlobalHotkeys:
+    """Registers system-wide hotkeys on a thread with its own message loop.
+
+    Windows only. Callbacks run on that thread; hop to the UI with on_ui().
+    """
+
+    def __init__(self, on_hotkey: Callable[[int], None]):
+        self._on_hotkey = on_hotkey
+        self._thread: threading.Thread | None = None
+        self._thread_id = 0
+        self._queue_ready = threading.Event()
+
+    @staticmethod
+    def supported() -> bool:
+        return sys.platform == "win32"
+
+    def start(self, bindings: dict[int, Hotkey], report: Callable[[list[int]], None]) -> None:
+        """(Re)register bindings. report() gets the ids Windows refused."""
+        self.stop()
+        if not self.supported() or not bindings:
+            report([])
+            return
+        self._queue_ready.clear()
+        self._thread = threading.Thread(target=self._run, args=(dict(bindings), report), daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        thread = self._thread
+        if thread is None:
+            return
+        # Wait until the thread has a message queue, or WM_QUIT would be lost.
+        self._queue_ready.wait(timeout=2)
+        if self._thread_id:
+            import ctypes
+
+            ctypes.windll.user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
+        thread.join(timeout=2)
+        self._thread = None
+        self._thread_id = 0
+
+    def _run(self, bindings: dict[int, Hotkey], report: Callable[[list[int]], None]) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+        user32.RegisterHotKey.restype = wintypes.BOOL
+        user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+        user32.GetMessageW.restype = wintypes.BOOL
+        user32.PeekMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG),
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.UINT,
+            wintypes.UINT,
+        ]
+        user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+
+        msg = wintypes.MSG()
+        # Create this thread's message queue before anyone posts WM_QUIT to it.
+        user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+        self._thread_id = ctypes.windll.kernel32.GetCurrentThreadId()
+        self._queue_ready.set()
+
+        registered: list[int] = []
+        refused: list[int] = []
+        for hotkey_id, hotkey in bindings.items():
+            if user32.RegisterHotKey(None, hotkey_id, hotkey.modifiers | MOD_NOREPEAT, hotkey.vk):
+                registered.append(hotkey_id)
+            else:
+                refused.append(hotkey_id)
+        report(refused)
+        try:
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.message == WM_HOTKEY:
+                    self._on_hotkey(int(msg.wParam))
+        finally:
+            for hotkey_id in registered:
+                user32.UnregisterHotKey(None, hotkey_id)
+
+
+def make_tray_image():
+    """A small page-turn glyph for the tray icon."""
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle((10, 4, 54, 60), radius=6, fill=(250, 250, 250, 255), outline=(30, 30, 30, 255), width=4)
+    for y in (18, 28, 38):
+        draw.line((18, y, 46, y), fill=(60, 60, 60, 255), width=3)
+    draw.polygon([(30, 46), (44, 46), (44, 40), (54, 50), (44, 60), (44, 54), (30, 54)], fill=(20, 110, 200, 255))
+    return img
+
+
+# ---------------------------------------------------------------------------
 # Settings
 # ---------------------------------------------------------------------------
 
@@ -709,8 +972,8 @@ def run_gui() -> None:
 
     root = tk.Tk()
     root.title(f"{APP_NAME} v{APP_VERSION}")
-    root.geometry("720x600")
-    root.minsize(600, 500)
+    root.geometry("720x720")
+    root.minsize(600, 560)
 
     notebook = ttk.Notebook(root)
     notebook.pack(fill="both", expand=True, padx=8, pady=8)
@@ -751,6 +1014,38 @@ def run_gui() -> None:
     next_btn.pack(side="left", padx=4)
     ttk.Label(page_row, text="Keys: \u2190/\u2192 or Page Up/Page Down").pack(side="left", padx=8)
 
+    hotkeys_box = ttk.LabelFrame(reader, text="Global hotkeys (work while the app is in the background)", padding=8)
+    hotkeys_box.pack(anchor="w", fill="x", pady=(0, 8))
+    hotkeys_on_var = tk.BooleanVar(value=bool(cfg.get("hotkeys_enabled", False)))
+    hotkey_next_var = tk.StringVar(value=cfg.get("hotkey_next") or DEFAULT_HOTKEY_NEXT)
+    hotkey_prev_var = tk.StringVar(value=cfg.get("hotkey_prev") or DEFAULT_HOTKEY_PREV)
+    tray_var = tk.BooleanVar(value=bool(cfg.get("keep_in_tray", True)))
+    hotkey_status = tk.StringVar(value="")
+    hotkeys_top = ttk.Frame(hotkeys_box)
+    hotkeys_top.pack(anchor="w", fill="x")
+    ttk.Checkbutton(hotkeys_top, text="Use global hotkeys", variable=hotkeys_on_var).pack(side="left")
+    apply_hotkeys_btn = ttk.Button(hotkeys_top, text="Apply")
+    apply_hotkeys_btn.pack(side="left", padx=8)
+    hotkey_rows = ttk.Frame(hotkeys_box)
+    hotkey_rows.pack(anchor="w", fill="x", pady=(4, 0))
+    record_buttons: dict[int, ttk.Button] = {}
+    for r, (hotkey_id, text, var) in enumerate(
+        (
+            (HOTKEY_NEXT_ID, "Next page:", hotkey_next_var),
+            (HOTKEY_PREV_ID, "Previous page:", hotkey_prev_var),
+        )
+    ):
+        ttk.Label(hotkey_rows, text=text).grid(row=r, column=0, sticky="w", pady=2)
+        ttk.Entry(hotkey_rows, textvariable=var, width=24).grid(row=r, column=1, sticky="w", padx=6, pady=2)
+        btn = ttk.Button(hotkey_rows, text="Record...")
+        btn.grid(row=r, column=2, sticky="w", pady=2)
+        record_buttons[hotkey_id] = btn
+    ttk.Label(hotkeys_box, textvariable=hotkey_status, foreground="#555", wraplength=600).pack(anchor="w", pady=(4, 0))
+    tray_check = ttk.Checkbutton(
+        hotkeys_box, text="Keep running in the system tray when the window is closed", variable=tray_var
+    )
+    tray_check.pack(anchor="w", pady=(4, 0))
+
     auto_row = ttk.Frame(reader)
     auto_row.pack(anchor="w", fill="x")
     ttk.Checkbutton(auto_row, text="Auto-send weather every", variable=auto_var).pack(side="left")
@@ -758,7 +1053,7 @@ def run_gui() -> None:
     ttk.Label(auto_row, text="minutes (fetches the city on the Weather tab)").pack(side="left")
 
     ttk.Label(reader, text="Sync log").pack(anchor="w", pady=(10, 0))
-    log_box = tk.Text(reader, height=14, state="disabled", wrap="word")
+    log_box = tk.Text(reader, height=10, state="disabled", wrap="word")
     log_box.pack(fill="both", expand=True)
 
     def log(message: str) -> None:
@@ -808,9 +1103,12 @@ def run_gui() -> None:
 
     connect_btn.configure(command=on_connect)
 
-    def page_turn(command: int) -> None:
+    def page_turn(command: int, from_hotkey: bool = False) -> None:
         if not ble.connected:
             status_var.set("Connect to the reader first")
+            if from_hotkey:
+                log("Hotkey pressed, but the reader is not connected")
+                tray_notify("Not connected to the reader. Open the app and press Connect.")
             return
         label = "Next page" if command == REMOTE_NEXT_PAGE else "Previous page"
 
@@ -834,6 +1132,163 @@ def run_gui() -> None:
         root.bind(key, lambda e: on_page_key(e, REMOTE_NEXT_PAGE))
     for key in ("<Left>", "<Prior>"):
         root.bind(key, lambda e: on_page_key(e, REMOTE_PREV_PAGE))
+
+    # ---- global hotkeys ----
+    hotkey_commands = {HOTKEY_NEXT_ID: REMOTE_NEXT_PAGE, HOTKEY_PREV_ID: REMOTE_PREV_PAGE}
+    hotkey_vars = {HOTKEY_NEXT_ID: hotkey_next_var, HOTKEY_PREV_ID: hotkey_prev_var}
+    hotkey_labels = {HOTKEY_NEXT_ID: "Next page", HOTKEY_PREV_ID: "Previous page"}
+
+    def on_hotkey(hotkey_id: int) -> None:
+        command = hotkey_commands.get(hotkey_id)
+        if command is not None:
+            on_ui(lambda: page_turn(command, from_hotkey=True))
+
+    hotkeys = GlobalHotkeys(on_hotkey)
+
+    def apply_hotkeys(quiet: bool = False) -> None:
+        cfg["hotkeys_enabled"] = bool(hotkeys_on_var.get())
+        if not hotkeys_on_var.get():
+            hotkeys.stop()
+            hotkey_status.set("Global hotkeys are off.")
+            save_config(cfg)
+            return
+        if not GlobalHotkeys.supported():
+            hotkey_status.set("Global hotkeys work on Windows only.")
+            return
+        parsed: dict[int, Hotkey] = {}
+        for hotkey_id, var in hotkey_vars.items():
+            try:
+                parsed[hotkey_id] = parse_hotkey(var.get())
+            except ValueError as e:
+                hotkey_status.set(f"{hotkey_labels[hotkey_id]}: {e}")
+                return
+            var.set(parsed[hotkey_id].text)
+        if parsed[HOTKEY_NEXT_ID].text == parsed[HOTKEY_PREV_ID].text:
+            hotkey_status.set("Next page and Previous page need different shortcuts.")
+            return
+        cfg["hotkey_next"] = parsed[HOTKEY_NEXT_ID].text
+        cfg["hotkey_prev"] = parsed[HOTKEY_PREV_ID].text
+        save_config(cfg)
+
+        def report(refused: list[int]) -> None:
+            def apply():
+                if refused:
+                    names = ", ".join(f"{hotkey_labels[i]} ({parsed[i].text})" for i in refused)
+                    msg = f"Windows refused {names}; another app may already use it. Pick another shortcut."
+                else:
+                    msg = (
+                        f"Active: Next page {parsed[HOTKEY_NEXT_ID].text}, "
+                        f"Previous page {parsed[HOTKEY_PREV_ID].text}."
+                    )
+                hotkey_status.set(msg)
+                if refused or not quiet:
+                    log(f"Hotkeys: {msg}")
+
+            on_ui(apply)
+
+        hotkeys.start(parsed, report)
+
+    def record_hotkey(hotkey_id: int) -> None:
+        dialog = tk.Toplevel(root)
+        dialog.title("Record shortcut")
+        dialog.transient(root)
+        dialog.resizable(False, False)
+        prompt = tk.StringVar(value="Press the shortcut, for example Ctrl+Alt+Right.\nEsc cancels.")
+        ttk.Label(dialog, textvariable=prompt, padding=16, justify="center").pack()
+        held: set[str] = set()
+        # The app's own hotkeys would swallow the keys being recorded.
+        hotkeys.stop()
+
+        def finish(text: str | None) -> None:
+            dialog.grab_release()
+            dialog.destroy()
+            if text:
+                hotkey_vars[hotkey_id].set(text)
+            apply_hotkeys(quiet=not hotkeys_on_var.get())
+
+        def on_press(event):
+            mod = MODIFIER_KEYSYMS.get(event.keysym)
+            if mod:
+                held.add(mod)
+                prompt.set(format_hotkey(held, "...") + "\nEsc cancels.")
+                return "break"
+            if event.keysym == "Escape" and not held:
+                finish(None)
+                return "break"
+            name = keysym_to_key_name(event.keysym)
+            if name is None:
+                prompt.set(f"{event.keysym} can't be used. Try another key.\nEsc cancels.")
+                return "break"
+            text = format_hotkey(held, name)
+            try:
+                parse_hotkey(text)
+            except ValueError as e:
+                prompt.set(f"{e}\nEsc cancels.")
+                return "break"
+            finish(text)
+            return "break"
+
+        def on_release(event):
+            mod = MODIFIER_KEYSYMS.get(event.keysym)
+            if mod:
+                held.discard(mod)
+            return "break"
+
+        dialog.bind("<KeyPress>", on_press)
+        dialog.bind("<KeyRelease>", on_release)
+        dialog.protocol("WM_DELETE_WINDOW", lambda: finish(None))
+        dialog.update_idletasks()
+        dialog.grab_set()
+        dialog.focus_force()
+
+    for hotkey_id, btn in record_buttons.items():
+        btn.configure(command=lambda i=hotkey_id: record_hotkey(i))
+    apply_hotkeys_btn.configure(command=apply_hotkeys)
+    hotkeys_on_var.trace_add("write", lambda *_: apply_hotkeys())
+
+    # ---- tray icon ----
+    tray: list = [None]
+    last_notify = [0.0]
+
+    def tray_notify(message: str) -> None:
+        icon = tray[0]
+        if icon is None or time.monotonic() - last_notify[0] < 10:
+            return
+        last_notify[0] = time.monotonic()
+        try:
+            icon.notify(message, APP_NAME)
+        except Exception:  # noqa: BLE001 - notifications are best effort
+            pass
+
+    def show_window() -> None:
+        root.deiconify()
+        root.lift()
+        root.focus_force()
+
+    def start_tray() -> None:
+        if sys.platform != "win32":
+            return
+        try:
+            import pystray
+        except Exception as e:  # noqa: BLE001 - the app still works without a tray
+            log(f"Tray icon unavailable: {e}")
+            return
+        menu = pystray.Menu(
+            pystray.MenuItem("Show", lambda icon, item: on_ui(show_window), default=True),
+            pystray.MenuItem("Next page", lambda icon, item: on_ui(lambda: page_turn(REMOTE_NEXT_PAGE, True))),
+            pystray.MenuItem("Previous page", lambda icon, item: on_ui(lambda: page_turn(REMOTE_PREV_PAGE, True))),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Quit", lambda icon, item: on_ui(quit_app)),
+        )
+        icon = pystray.Icon("CrossDiTo Companion", make_tray_image(), APP_NAME, menu)
+        try:
+            icon.run_detached()
+        except Exception as e:  # noqa: BLE001
+            log(f"Tray icon unavailable: {e}")
+            return
+        tray[0] = icon
+
+    tray_var.trace_add("write", lambda *_: (cfg.__setitem__("keep_in_tray", bool(tray_var.get())), save_config(cfg)))
 
     # ---- Weather tab ----
     weather = ttk.Frame(notebook, padding=10)
@@ -1192,13 +1647,36 @@ def run_gui() -> None:
             fn()
         root.after(50, pump)
 
-    def on_close() -> None:
+    hidden_notice = [False]
+
+    def quit_app() -> None:
         save_config(cfg)
+        hotkeys.stop()
+        if tray[0] is not None:
+            try:
+                tray[0].stop()
+            except Exception:  # noqa: BLE001
+                pass
+            tray[0] = None
         if usb_link[0] is not None:
             usb_link[0].close()
         root.destroy()
 
+    def on_close() -> None:
+        if tray[0] is not None and tray_var.get():
+            root.withdraw()
+            if not hidden_notice[0]:
+                hidden_notice[0] = True
+                tray_notify("Still running in the tray. Right-click the icon to quit.")
+            return
+        quit_app()
+
     root.protocol("WM_DELETE_WINDOW", on_close)
+    if sys.platform != "win32":
+        tray_check.configure(state="disabled")
+    start_tray()
+    if hotkeys_on_var.get():
+        apply_hotkeys(quiet=True)
     refresh_ports()
     pump()
     auto_tick()
@@ -1215,6 +1693,13 @@ def self_check(out_path: str) -> int:
         from bleak.backends.winrt.client import BleakClientWinRT  # noqa: F401
         from bleak.backends.winrt.scanner import BleakScannerWinRT  # noqa: F401
     from PIL import Image  # noqa: F401
+
+    if sys.platform == "win32":
+        import pystray  # noqa: F401
+        import pystray._win32  # noqa: F401
+
+        make_tray_image()
+        parse_hotkey(DEFAULT_HOTKEY_NEXT)
 
     frame = encode_weather_frame(
         WeatherData("Hanoi", 270, 290, 240, 300, 76, WeatherCondition.CLOUDY, 12, 1789986000)

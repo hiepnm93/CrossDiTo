@@ -5,7 +5,7 @@ One window, three tabs:
 
 | Tab | Link | What it does | Reader must be on |
 | --- | --- | --- | --- |
-| Reader | Bluetooth LE | Connect to `CrossDiTo-X4`, turn pages (Previous/Next buttons, arrow keys), show link status, sync log, auto-send weather every N minutes | Home → Phone Companion, or a book open with Bluetooth Page Turn on |
+| Reader | Bluetooth LE | Connect to `CrossDiTo-X4`, turn pages (Previous/Next buttons, arrow keys, global hotkeys), show link status, sync log, auto-send weather every N minutes | Home → Phone Companion, or a book open with Bluetooth Page Turn on |
 | Weather | Bluetooth LE | Fetch weather from Open-Meteo (no API key), edit values, **Send to X4** | Home → Phone Companion |
 | USB | USB cable (COM port) | Device status, browse the SD card, upload books, download, delete, new folder, screenshot | Home screen (screenshot works on any screen) |
 
@@ -23,8 +23,8 @@ cd windows-companion
 uv run x4_companion.py
 ```
 
-(or double-click `run.bat`). uv installs `bleak`, `pyserial` and `pillow`
-from the script header.
+(or double-click `run.bat`). uv installs `bleak`, `pyserial`, `pillow` and
+`pystray` from the script header.
 
 ## Build a single exe
 
@@ -59,6 +59,16 @@ and run the USB client against a fake reader.
   turn on Settings > Controls > Bluetooth Page Turn, open a book, then press
   Connect here. Use the Previous/Next buttons on the Reader tab, or the
   arrow and Page Up/Page Down keys while the Reader tab is showing.
+- Global hotkeys: on the Reader tab, tick **Use global hotkeys** to turn pages
+  from any app, even while this window is hidden. The defaults are
+  `Ctrl+Alt+Right` (next) and `Ctrl+Alt+Left` (previous). Press **Record...**
+  and then the keys, or type a shortcut such as `Ctrl+Shift+PageDown`,
+  `F9` or `MediaNext`, then **Apply**. A shortcut needs Ctrl, Alt, Shift or
+  Win unless it is a function, media or volume key. If another program
+  already owns the shortcut, the status line says so; pick another one.
+- Background: with **Keep running in the system tray** on (the default),
+  closing the window hides it to the tray. Click the tray icon to show it
+  again; right-click for Next page, Previous page and Quit.
 - If the reader drops the link (for example older firmware restarts Bluetooth
   when a book opens), the app keeps trying to reconnect for about four
   minutes until you press Disconnect.

@@ -393,3 +393,72 @@ def test_user_disconnect_does_not_reconnect(monkeypatch):
     link._loop.call_soon_threadsafe(clients[-1].on_drop, clients[-1])
     time.sleep(0.2)
     assert len(clients) == 1 and not link.connected
+
+
+# --- Global hotkeys ---------------------------------------------------------
+
+
+def test_parse_hotkey_default_shortcuts():
+    nxt = x4.parse_hotkey(x4.DEFAULT_HOTKEY_NEXT)
+    assert nxt.modifiers == x4.MOD_CONTROL | x4.MOD_ALT
+    assert nxt.vk == 0x27  # VK_RIGHT
+    assert nxt.text == "Ctrl+Alt+Right"
+    prev = x4.parse_hotkey(x4.DEFAULT_HOTKEY_PREV)
+    assert prev.vk == 0x25  # VK_LEFT
+
+
+def test_parse_hotkey_is_case_and_space_insensitive_and_canonical():
+    hotkey = x4.parse_hotkey(" shift + control + pagedown ")
+    assert hotkey.modifiers == x4.MOD_CONTROL | x4.MOD_SHIFT
+    assert hotkey.vk == 0x22
+    assert hotkey.text == "Ctrl+Shift+PageDown"
+    assert x4.parse_hotkey("win+n").text == "Win+N"
+    assert x4.parse_hotkey("Alt+F5").vk == 0x74
+
+
+def test_parse_hotkey_allows_bare_function_and_media_keys():
+    assert x4.parse_hotkey("F9").modifiers == 0
+    assert x4.parse_hotkey("MediaNext").vk == 0xB0
+    assert x4.parse_hotkey("VolumeUp").vk == 0xAF
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["", "Ctrl+Alt", "Ctrl+Alt+Right+Left", "Ctrl+Bogus", "Right", "A", "Ctrl++Right"],
+)
+def test_parse_hotkey_rejects_unusable_text(text):
+    with pytest.raises(ValueError):
+        x4.parse_hotkey(text)
+
+
+def test_keysym_to_key_name_maps_tk_keysyms():
+    assert x4.keysym_to_key_name("Right") == "Right"
+    assert x4.keysym_to_key_name("Prior") == "PageUp"
+    assert x4.keysym_to_key_name("Next") == "PageDown"
+    assert x4.keysym_to_key_name("space") == "Space"
+    assert x4.keysym_to_key_name("a") == "A"
+    assert x4.keysym_to_key_name("7") == "7"
+    assert x4.keysym_to_key_name("F12") == "F12"
+    assert x4.keysym_to_key_name("KP_4") == "Numpad4"
+    assert x4.keysym_to_key_name("XF86AudioNext") == "MediaNext"
+    assert x4.keysym_to_key_name("Caps_Lock") is None
+
+
+def test_recorded_shortcut_round_trips_through_parser():
+    text = x4.format_hotkey({"Alt", "Ctrl"}, x4.keysym_to_key_name("Next"))
+    assert text == "Ctrl+Alt+PageDown"
+    assert x4.parse_hotkey(text).text == text
+
+
+def test_global_hotkeys_is_a_no_op_off_windows(monkeypatch):
+    monkeypatch.setattr(x4.sys, "platform", "linux")
+    reports = []
+    hk = x4.GlobalHotkeys(lambda _id: None)
+    hk.start({x4.HOTKEY_NEXT_ID: x4.parse_hotkey("Ctrl+Alt+Right")}, reports.append)
+    hk.stop()
+    assert reports == [[]]
+
+
+def test_tray_image_renders():
+    img = x4.make_tray_image()
+    assert img.size == (64, 64)
