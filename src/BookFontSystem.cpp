@@ -62,8 +62,8 @@ void BookFontSystem::open(Epub& epub, GfxRenderer& renderer) {
     face.family = source.family;
     face.style = style;
     face.href = FsHelpers::normalisePath(FsHelpers::decodeUriEscapes(source.href));
-    // cppcheck-suppress useStlAlgorithm
     for (const uint32_t value : {face.family, static_cast<uint32_t>(style)})
+      // cppcheck-suppress useStlAlgorithm
       signature_ = (signature_ ^ value) * 16777619U;
     // cppcheck-suppress useStlAlgorithm
     for (const unsigned char c : face.href) signature_ = (signature_ ^ c) * 16777619U;
@@ -182,9 +182,9 @@ uint32_t BookFontSystem::faceSignature(const uint32_t mask) const {
   for (size_t i = 0; i < faceCount_; ++i) {
     if (!(mask & (1U << i))) continue;
     const auto& face = faces_[i];
-    // cppcheck-suppress useStlAlgorithm
     for (const uint32_t value : {face.family, static_cast<uint32_t>(face.style),
                                  face.font ? face.font->fingerprint() : 0U, static_cast<uint32_t>(face.registered)})
+      // cppcheck-suppress useStlAlgorithm
       hash = (hash ^ value) * 16777619U;
   }
   return hash;
