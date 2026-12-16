@@ -1,0 +1,1081 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#   "bleak>=0.22",
+#   "pyserial>=3.5",
+#   "pillow>=10",
+# ]
+# ///
+"""CrossDiTo Companion for Windows.
+
+Desktop counterpart of the Android companion app (android-companion/).
+
+Two links to the X4 Pro:
+  * Bluetooth LE (Phone Companion screen open on the reader): push weather,
+    using the companion protocol in docs/companion-protocol.md.
+  * USB cable (reader on the Home screen): device status, SD card file
+    browser (list, upload, download, delete, new folder) and screenshots,
+    using the USB serial protocol in src/network/UsbSerialFileTransfer.cpp.
+
+Run:  uv run x4_companion.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import queue
+import struct
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+import zlib
+from dataclasses import dataclass, field
+from enum import IntEnum
+from pathlib import Path
+from typing import Callable
+
+APP_NAME = "CrossDiTo Companion for Windows"
+APP_VERSION = "0.1.0"
+
+# ---------------------------------------------------------------------------
+# Companion protocol v1 (BLE) - mirror of android-companion CompanionProtocol.kt
+# ---------------------------------------------------------------------------
+
+PROTOCOL_VERSION = 1
+TYPE_WEATHER = 0x01
+FRAME_HEADER_BYTES = 4
+MAX_PAYLOAD_BYTES = 480
+MAX_FRAME_BYTES = FRAME_HEADER_BYTES + MAX_PAYLOAD_BYTES
+WEATHER_LOCATION_MAX_BYTES = 31
+SAFE_CHUNK_SIZE = 20
+
+DEVICE_NAME = "CrossDiTo-X4"
+SERVICE_UUID = "c0de0001-5b1e-4c7d-8a9f-000000000001"
+DATA_CHAR_UUID = "c0de0001-5b1e-4c7d-8a9f-000000000002"
+STATUS_CHAR_UUID = "c0de0001-5b1e-4c7d-8a9f-000000000003"
+
+
+class WeatherCondition(IntEnum):
+    CLEAR = 0
+    PARTLY_CLOUDY = 1
+    CLOUDY = 2
+    RAIN = 3
+    HEAVY_RAIN = 4
+    THUNDERSTORM = 5
+    SNOW = 6
+    FOG = 7
+    UNKNOWN = 8
+
+
+STATUS_ERRORS = {
+    0: "no error",
+    1: "incomplete frame",
+    2: "unsupported protocol version",
+    3: "unknown message type",
+    4: "payload length too large",
+    5: "payload failed validation",
+    6: "frame too large",
+}
+
+
+@dataclass
+class WeatherData:
+    location: str
+    temperature_deci_c: int
+    feels_like_deci_c: int
+    temp_min_deci_c: int
+    temp_max_deci_c: int
+    humidity: int
+    condition: WeatherCondition = WeatherCondition.UNKNOWN
+    wind_kph: int = 0
+    timestamp: int = field(default_factory=lambda: int(time.time()))
+
+
+def truncate_utf8(value: str, max_bytes: int) -> bytes:
+    """Encode to UTF-8 and cut at most max_bytes without splitting a character."""
+    raw = value.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return raw
+    cut = max_bytes
+    while cut > 0 and (raw[cut] & 0xC0) == 0x80:
+        cut -= 1  # step back off a continuation byte
+    return raw[:cut]
+
+
+def _i16(value: int) -> int:
+    if not -32768 <= value <= 32767:
+        raise ValueError(f"temperature out of range: {value}")
+    return value
+
+
+def encode_weather_payload(data: WeatherData) -> bytes:
+    condition = WeatherCondition(int(data.condition))
+    if not 0 <= data.humidity <= 100:
+        raise ValueError(f"humidity out of range: {data.humidity}")
+    location = truncate_utf8(data.location, WEATHER_LOCATION_MAX_BYTES)
+    wind = max(0, min(255, int(data.wind_kph)))
+    return (
+        struct.pack(
+            ">BhhhhBQB",
+            int(condition),
+            _i16(data.temperature_deci_c),
+            _i16(data.feels_like_deci_c),
+            _i16(data.temp_min_deci_c),
+            _i16(data.temp_max_deci_c),
+            data.humidity,
+            data.timestamp & 0xFFFFFFFFFFFFFFFF,
+            len(location),
+        )
+        + location
+        + bytes([wind])
+    )
+
+
+def encode_frame(msg_type: int, payload: bytes) -> bytes:
+    if len(payload) > MAX_PAYLOAD_BYTES:
+        raise ValueError("payload too large")
+    return struct.pack(">BBH", PROTOCOL_VERSION, msg_type, len(payload)) + payload
+
+
+def encode_weather_frame(data: WeatherData) -> bytes:
+    return encode_frame(TYPE_WEATHER, encode_weather_payload(data))
+
+
+def chunk(frame: bytes, size: int = SAFE_CHUNK_SIZE) -> list[bytes]:
+    if size <= 0:
+        raise ValueError("chunk size must be positive")
+    return [frame[i : i + size] for i in range(0, len(frame), size)]
+
+
+def decode_status(value: bytes) -> tuple[int, bool, int]:
+    """Return (protocol version, phone connected, last error code)."""
+    if len(value) < 3:
+        raise ValueError("STATUS value too short")
+    return value[0], value[1] == 1, value[2]
+
+
+# ---------------------------------------------------------------------------
+# Weather (Open-Meteo, no API key) - mirror of OpenMeteoWeatherProvider.kt
+# ---------------------------------------------------------------------------
+
+
+def wmo_to_condition(code: int) -> WeatherCondition:
+    if code == 0:
+        return WeatherCondition.CLEAR
+    if code in (1, 2):
+        return WeatherCondition.PARTLY_CLOUDY
+    if code == 3:
+        return WeatherCondition.CLOUDY
+    if code in (51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82):
+        return WeatherCondition.RAIN
+    if code in (95, 96, 99):
+        return WeatherCondition.THUNDERSTORM
+    if code in (71, 73, 75, 77, 85, 86):
+        return WeatherCondition.SNOW
+    if code in (45, 48):
+        return WeatherCondition.FOG
+    return WeatherCondition.UNKNOWN
+
+
+def _http_get_json(url: str) -> dict:
+    req = urllib.request.Request(url, headers={"User-Agent": "crossdito-companion-windows"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def fetch_weather(city: str, http_get: Callable[[str], dict] = _http_get_json) -> WeatherData:
+    query = city.strip()
+    if not query:
+        raise ValueError("Enter a city name first")
+    geo = http_get(
+        "https://geocoding-api.open-meteo.com/v1/search?name="
+        + urllib.parse.quote(query)
+        + "&count=1&language=en&format=json"
+    )
+    results = geo.get("results") or []
+    if not results:
+        raise ValueError(f'City "{query}" not found')
+    place = results[0]
+    forecast = http_get(
+        "https://api.open-meteo.com/v1/forecast"
+        f"?latitude={place['latitude']}&longitude={place['longitude']}"
+        "&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code"
+        "&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1"
+    )
+    current = forecast["current"]
+    daily = forecast["daily"]
+    return WeatherData(
+        location=place.get("name", query),
+        temperature_deci_c=round(current["temperature_2m"] * 10),
+        feels_like_deci_c=round(current["apparent_temperature"] * 10),
+        temp_min_deci_c=round(daily["temperature_2m_min"][0] * 10),
+        temp_max_deci_c=round(daily["temperature_2m_max"][0] * 10),
+        humidity=max(0, min(100, int(current.get("relative_humidity_2m", 0)))),
+        condition=wmo_to_condition(int(current.get("weather_code", -1))),
+        wind_kph=max(0, min(255, round(current.get("wind_speed_10m", 0.0)))),
+        timestamp=int(time.time()),
+    )
+
+
+# ---------------------------------------------------------------------------
+# BLE client (bleak, runs its own asyncio loop on a worker thread)
+# ---------------------------------------------------------------------------
+
+
+class BleLink:
+    """Thread-safe wrapper: call from the UI thread, callbacks arrive on the worker thread."""
+
+    def __init__(self, on_state: Callable[[str, str], None]):
+        self._on_state = on_state
+        self._loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
+        self._thread.start()
+        self._client = None
+        self.address: str | None = None
+
+    def _submit(self, coro, done: Callable[[bool, str], None] | None = None):
+        fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
+
+        def _finish(f):
+            if done is None:
+                return
+            try:
+                done(True, f.result() or "")
+            except Exception as exc:  # report every failure to the UI
+                done(False, str(exc) or exc.__class__.__name__)
+
+        fut.add_done_callback(_finish)
+
+    @property
+    def connected(self) -> bool:
+        return self._client is not None and self._client.is_connected
+
+    def connect(self, saved_address: str | None, done: Callable[[bool, str], None]):
+        self._submit(self._connect(saved_address), done)
+
+    def disconnect(self, done: Callable[[bool, str], None] | None = None):
+        self._submit(self._disconnect(), done)
+
+    def send_weather(self, data: WeatherData, done: Callable[[bool, str], None]):
+        self._submit(self._send(encode_weather_frame(data)), done)
+
+    async def _connect(self, saved_address: str | None) -> str:
+        from bleak import BleakClient, BleakScanner
+
+        await self._disconnect()
+        self._on_state("scanning", f"Scanning for {DEVICE_NAME}...")
+
+        def match(device, adv) -> bool:
+            uuids = [u.lower() for u in (adv.service_uuids or [])]
+            return device.name == DEVICE_NAME or adv.local_name == DEVICE_NAME or SERVICE_UUID in uuids
+
+        target = await BleakScanner.find_device_by_filter(match, timeout=12.0)
+        if target is None and saved_address:
+            # The reader advertises only while its Phone Companion screen is open;
+            # a saved address still helps when the scan misses the name.
+            self._on_state("connecting", f"Scan found nothing, trying saved address {saved_address}...")
+            target = saved_address
+        if target is None:
+            raise RuntimeError(
+                f"{DEVICE_NAME} not found. Open Home > Phone Companion on the reader and keep it near the PC."
+            )
+
+        address = target if isinstance(target, str) else target.address
+        self._on_state("connecting", f"Connecting to {address}...")
+        client = BleakClient(target, disconnected_callback=self._on_disconnected)
+        await client.connect(timeout=15.0)
+        self._client = client
+        self.address = address
+
+        try:
+            await client.start_notify(STATUS_CHAR_UUID, self._on_status)
+        except Exception as exc:  # notify is optional; reads still work
+            self._on_state("ready", f"Status notifications unavailable: {exc}")
+        status = await client.read_gatt_char(STATUS_CHAR_UUID)
+        version, _, err = decode_status(bytes(status))
+        if version != PROTOCOL_VERSION:
+            await self._disconnect()
+            raise RuntimeError(f"Reader speaks protocol v{version}, this app speaks v{PROTOCOL_VERSION}")
+        self._on_state("ready", f"Connected to {DEVICE_NAME} ({address}), last error: {STATUS_ERRORS.get(err, err)}")
+        return address
+
+    async def _disconnect(self) -> str:
+        client, self._client = self._client, None
+        if client is not None and client.is_connected:
+            await client.disconnect()
+        return "Disconnected"
+
+    async def _send(self, frame: bytes) -> str:
+        client = self._client
+        if client is None or not client.is_connected:
+            raise RuntimeError("Not connected to the reader")
+        mtu = getattr(client, "mtu_size", 23) or 23
+        size = max(SAFE_CHUNK_SIZE, min(mtu - 3, MAX_FRAME_BYTES))
+        for part in chunk(frame, size):
+            await client.write_gatt_char(DATA_CHAR_UUID, part, response=False)
+        return f"Sent {len(frame)} bytes"
+
+    def _on_disconnected(self, _client):
+        self._client = None
+        self._on_state("disconnected", "Reader disconnected")
+
+    def _on_status(self, _char, value: bytearray):
+        try:
+            _, connected, err = decode_status(bytes(value))
+        except ValueError:
+            return
+        if err:
+            self._on_state("error", f"Reader rejected data: {STATUS_ERRORS.get(err, err)}")
+        elif connected:
+            self._on_state("ready", "Reader status OK")
+
+
+# ---------------------------------------------------------------------------
+# USB serial client - host side of src/network/UsbSerialFileTransfer.cpp
+# ---------------------------------------------------------------------------
+
+CMD_MAGIC = b"CMND"
+ACK = 0x06
+USB_CHUNK = 256
+ESPRESSIF_VID = 0x303A
+
+
+class UsbError(RuntimeError):
+    pass
+
+
+@dataclass
+class RemoteEntry:
+    name: str
+    is_dir: bool
+    size: int = 0
+
+
+class _Rx:
+    """Buffered reader over a pyserial-like port. Log lines share the wire, so
+    responses are picked out of the stream by their prefix."""
+
+    def __init__(self, port):
+        self.port = port
+        self.buf = bytearray()
+
+    def _fill(self, deadline: float) -> None:
+        waiting = getattr(self.port, "in_waiting", 0) or 1
+        data = self.port.read(max(1, waiting))
+        if data:
+            self.buf += data
+        elif time.monotonic() > deadline:
+            raise UsbError("Timed out waiting for the reader")
+
+    def clear(self) -> None:
+        self.buf.clear()
+        reset = getattr(self.port, "reset_input_buffer", None)
+        if reset:
+            reset()
+
+    def read_line(self, deadline: float) -> str:
+        while True:
+            idx = self.buf.find(b"\n")
+            if idx >= 0:
+                raw = bytes(self.buf[:idx])
+                del self.buf[: idx + 1]
+                return raw.replace(b"\x06", b"").decode("utf-8", "replace").strip("\r")
+            self._fill(deadline)
+
+    def read_exact(self, n: int, deadline: float) -> bytes:
+        while len(self.buf) < n:
+            self._fill(deadline)
+        out = bytes(self.buf[:n])
+        del self.buf[:n]
+        return out
+
+    def wait_ack(self, deadline: float) -> None:
+        """Wait for the 0x06 ACK byte; an ERR line before it fails the transfer."""
+        while True:
+            idx = self.buf.find(bytes([ACK]))
+            nl = self.buf.find(b"\n")
+            if idx >= 0 and (nl < 0 or idx < nl):
+                del self.buf[: idx + 1]
+                return
+            if nl >= 0:
+                line = self.read_line(deadline)
+                if line.startswith("ERR:"):
+                    raise UsbError(line)
+                continue  # BUSY:/log lines
+            self._fill(deadline)
+
+    def wait_response(self, prefixes: tuple[str, ...], deadline: float) -> str:
+        while True:
+            line = self.read_line(deadline)
+            if line.startswith("ERR:"):
+                raise UsbError(line)
+            if line.startswith(prefixes):
+                return line
+
+
+class UsbLink:
+    def __init__(self, port):
+        self.port = port
+        self.rx = _Rx(port)
+        self.lock = threading.Lock()
+
+    @classmethod
+    def open(cls, device: str) -> "UsbLink":
+        import serial
+
+        return cls(serial.Serial(device, 115200, timeout=0.2, write_timeout=5))
+
+    @staticmethod
+    def list_ports() -> list[tuple[str, str]]:
+        from serial.tools import list_ports
+
+        ports = []
+        for p in list_ports.comports():
+            label = p.description or p.device
+            if p.vid == ESPRESSIF_VID:
+                label = f"{label} (Espressif)"
+            ports.append((p.device, f"{p.device} - {label}"))
+        ports.sort(key=lambda item: 0 if "Espressif" in item[1] else 1)
+        return ports
+
+    def close(self) -> None:
+        try:
+            self.port.close()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _path(path: str) -> bytes:
+        raw = path.encode("utf-8")
+        if not raw or len(raw) >= 256:
+            raise UsbError("Path must be 1-255 bytes")
+        return struct.pack("<H", len(raw)) + raw
+
+    def _cmd(self, sub: str, *payload: bytes) -> None:
+        self.rx.clear()
+        self.port.write(CMD_MAGIC + sub.encode("ascii") + b"".join(payload))
+        flush = getattr(self.port, "flush", None)
+        if flush:
+            flush()
+
+    def status(self) -> dict[str, str]:
+        with self.lock:
+            self._cmd("S")
+            line = self.rx.wait_response(("STATUS:",), time.monotonic() + 3)
+        fields = {}
+        for part in line[len("STATUS:") :].split(","):
+            key, _, value = part.partition("=")
+            fields[key] = value
+        return fields
+
+    def list_dir(self, path: str) -> list[RemoteEntry]:
+        with self.lock:
+            self._cmd("A", self._path(path))
+            deadline = time.monotonic() + 10
+            self.rx.wait_response(("DIR:",), deadline)
+            entries = []
+            while True:
+                line = self.rx.read_line(deadline)
+                if line == "END":
+                    break
+                if line.startswith("ERR:"):
+                    raise UsbError(line)
+                if line.startswith("d|"):
+                    entries.append(RemoteEntry(line[2:], True))
+                elif line.startswith("f|"):
+                    parts = line.split("|")
+                    size = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+                    entries.append(RemoteEntry(parts[1], False, size))
+        entries.sort(key=lambda e: (not e.is_dir, e.name.lower()))
+        return entries
+
+    def mkdir(self, path: str) -> None:
+        with self.lock:
+            self._cmd("K", self._path(path))
+            self.rx.wait_response(("OK",), time.monotonic() + 5)
+
+    def remove(self, path: str) -> None:
+        with self.lock:
+            self._cmd("R", self._path(path))
+            self.rx.wait_response(("OK",), time.monotonic() + 30)
+
+    def rename(self, src: str, dst: str) -> None:
+        with self.lock:
+            self._cmd("N", self._path(src), self._path(dst))
+            self.rx.wait_response(("OK",), time.monotonic() + 10)
+
+    def upload(self, data: bytes, path: str, progress: Callable[[int, int], None] | None = None) -> None:
+        with self.lock:
+            self._cmd("W", self._path(path), struct.pack("<I", len(data)))
+            self.rx.wait_response(("READY",), time.monotonic() + 5)
+            sent = 0
+            for i in range(0, len(data), USB_CHUNK):
+                part = data[i : i + USB_CHUNK]
+                self.port.write(part)
+                sent += len(part)
+                # The reader ACKs every chunk, and once more after the final
+                # chunk when the file is flushed to SD.
+                self.rx.wait_ack(time.monotonic() + 50)
+                if progress:
+                    progress(sent, len(data))
+            self.port.write(struct.pack("<I", zlib.crc32(data) & 0xFFFFFFFF))
+            self.rx.wait_response(("OK",), time.monotonic() + 30)
+
+    def download(self, path: str, progress: Callable[[int, int], None] | None = None) -> bytes:
+        with self.lock:
+            self._cmd("T", self._path(path))
+            self.rx.wait_response(("READY",), time.monotonic() + 5)
+            deadline = time.monotonic() + 10
+            (size,) = struct.unpack("<I", self.rx.read_exact(4, deadline))
+            out = bytearray()
+            while len(out) < size:
+                want = min(4096, size - len(out))
+                out += self.rx.read_exact(want, time.monotonic() + 30)
+                if progress:
+                    progress(len(out), size)
+            (crc,) = struct.unpack("<I", self.rx.read_exact(4, time.monotonic() + 10))
+        if zlib.crc32(out) & 0xFFFFFFFF != crc:
+            raise UsbError("Checksum mismatch, download corrupted")
+        return bytes(out)
+
+    def screenshot(self) -> bytes:
+        """Raw 1-bit frame buffer of the current screen."""
+        with self.lock:
+            self.rx.clear()
+            self.port.write(b"CMD:SCREENSHOT\n")
+            line = self.rx.wait_response(("SCREENSHOT_START:",), time.monotonic() + 5)
+            size = int(line.split(":", 1)[1])
+            return self.rx.read_exact(size, time.monotonic() + 30)
+
+
+def screenshot_to_image(raw: bytes):
+    """Panel buffer is 800x480 landscape, 1 bit per pixel; the reader is held portrait."""
+    from PIL import Image
+
+    width, height = 800, 480
+    if len(raw) != width * height // 8:
+        raise ValueError(f"Unexpected screenshot size {len(raw)} bytes")
+    return Image.frombytes("1", (width, height), raw).transpose(Image.Transpose.ROTATE_270)
+
+
+def remote_join(folder: str, name: str) -> str:
+    return (folder.rstrip("/") + "/" + name) if folder not in ("", "/") else "/" + name
+
+
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+
+
+def config_path() -> Path:
+    base = os.environ.get("APPDATA") or str(Path.home() / ".config")
+    return Path(base) / "CrossDiTo Companion" / "config.json"
+
+
+def load_config() -> dict:
+    try:
+        return json.loads(config_path().read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config(cfg: dict) -> None:
+    path = config_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), "utf-8")
+    except OSError:
+        pass
+
+
+def parse_number(text: str) -> float:
+    """Accept decimal commas, as the Android app does."""
+    return float(text.strip().replace(",", "."))
+
+
+# ---------------------------------------------------------------------------
+# GUI (tkinter, standard library)
+# ---------------------------------------------------------------------------
+
+
+def run_gui() -> None:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+
+    cfg = load_config()
+    ui_queue: queue.Queue[Callable[[], None]] = queue.Queue()
+
+    def on_ui(fn: Callable[[], None]) -> None:
+        ui_queue.put(fn)
+
+    root = tk.Tk()
+    root.title(f"{APP_NAME} v{APP_VERSION}")
+    root.geometry("720x600")
+    root.minsize(600, 500)
+
+    notebook = ttk.Notebook(root)
+    notebook.pack(fill="both", expand=True, padx=8, pady=8)
+
+    # ---- Reader (BLE connection) tab ----
+    reader = ttk.Frame(notebook, padding=10)
+    notebook.add(reader, text="Reader")
+
+    status_var = tk.StringVar(value="Disconnected")
+    address_var = tk.StringVar(value=cfg.get("ble_address") or "No reader paired yet")
+    auto_var = tk.BooleanVar(value=bool(cfg.get("auto_send", False)))
+    interval_var = tk.StringVar(value=str(cfg.get("auto_minutes", 1)))
+
+    ttk.Label(reader, text="Bluetooth (open Home > Phone Companion on the reader)").pack(anchor="w")
+    ttk.Label(reader, textvariable=status_var, font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(6, 0))
+    ttk.Label(reader, textvariable=address_var).pack(anchor="w")
+    connect_btn = ttk.Button(reader, text="Connect")
+    connect_btn.pack(anchor="w", pady=8)
+
+    auto_row = ttk.Frame(reader)
+    auto_row.pack(anchor="w", fill="x")
+    ttk.Checkbutton(auto_row, text="Auto-send weather every", variable=auto_var).pack(side="left")
+    ttk.Spinbox(auto_row, from_=1, to=120, width=4, textvariable=interval_var).pack(side="left", padx=4)
+    ttk.Label(auto_row, text="minutes (fetches the city on the Weather tab)").pack(side="left")
+
+    ttk.Label(reader, text="Sync log").pack(anchor="w", pady=(10, 0))
+    log_box = tk.Text(reader, height=14, state="disabled", wrap="word")
+    log_box.pack(fill="both", expand=True)
+
+    def log(message: str) -> None:
+        stamp = time.strftime("%H:%M:%S")
+        log_box.configure(state="normal")
+        log_box.insert("end", f"[{stamp}] {message}\n")
+        log_box.see("end")
+        log_box.configure(state="disabled")
+
+    def on_ble_state(state: str, message: str) -> None:
+        def apply():
+            status_var.set(message)
+            connect_btn.configure(text="Disconnect" if ble.connected else "Connect")
+            if state in ("ready", "disconnected", "error"):
+                log(message)
+
+        on_ui(apply)
+
+    ble = BleLink(on_ble_state)
+
+    def on_connect() -> None:
+        if ble.connected:
+            ble.disconnect(lambda ok, msg: on_ui(lambda: on_ble_state("disconnected", msg)))
+            return
+        connect_btn.configure(state="disabled")
+
+        def done(ok: bool, msg: str) -> None:
+            def apply():
+                connect_btn.configure(state="normal")
+                if ok:
+                    cfg["ble_address"] = msg
+                    save_config(cfg)
+                    address_var.set(f"Reader address: {msg}")
+                else:
+                    status_var.set(f"Connect failed: {msg}")
+                    log(f"Connect failed: {msg}")
+                connect_btn.configure(text="Disconnect" if ble.connected else "Connect")
+
+            on_ui(apply)
+
+        ble.connect(cfg.get("ble_address"), done)
+
+    connect_btn.configure(command=on_connect)
+
+    # ---- Weather tab ----
+    weather = ttk.Frame(notebook, padding=10)
+    notebook.add(weather, text="Weather")
+
+    fetch_status = tk.StringVar(value="")
+    fields: dict[str, tk.StringVar] = {}
+    labels = [
+        ("city", "City"),
+        ("temp", "Temperature (°C)"),
+        ("feels", "Feels like (°C)"),
+        ("min", "Min (°C)"),
+        ("max", "Max (°C)"),
+        ("humidity", "Humidity (%)"),
+        ("wind", "Wind (km/h)"),
+    ]
+    fetch_btn = ttk.Button(weather, text="Fetch weather (Open-Meteo)")
+    fetch_btn.grid(row=0, column=0, columnspan=2, sticky="we")
+    ttk.Label(weather, textvariable=fetch_status, foreground="#555").grid(row=1, column=0, columnspan=2, sticky="w")
+    for i, (key, text) in enumerate(labels, start=2):
+        ttk.Label(weather, text=text).grid(row=i, column=0, sticky="w", pady=3)
+        var = tk.StringVar(value=cfg.get("city", "Hanoi") if key == "city" else "")
+        fields[key] = var
+        ttk.Entry(weather, textvariable=var, width=30).grid(row=i, column=1, sticky="we", pady=3)
+    cond_var = tk.StringVar(value=WeatherCondition.CLOUDY.name)
+    row = len(labels) + 2
+    ttk.Label(weather, text="Condition").grid(row=row, column=0, sticky="w", pady=3)
+    ttk.Combobox(
+        weather, textvariable=cond_var, values=[c.name for c in WeatherCondition], state="readonly"
+    ).grid(row=row, column=1, sticky="we", pady=3)
+    send_btn = ttk.Button(weather, text="Send to X4")
+    send_btn.grid(row=row + 1, column=0, columnspan=2, sticky="we", pady=(10, 0))
+    weather.columnconfigure(1, weight=1)
+
+    def fill_fields(w: WeatherData) -> None:
+        fields["city"].set(w.location)
+        fields["temp"].set(f"{w.temperature_deci_c / 10:g}")
+        fields["feels"].set(f"{w.feels_like_deci_c / 10:g}")
+        fields["min"].set(f"{w.temp_min_deci_c / 10:g}")
+        fields["max"].set(f"{w.temp_max_deci_c / 10:g}")
+        fields["humidity"].set(str(w.humidity))
+        fields["wind"].set(str(w.wind_kph))
+        cond_var.set(w.condition.name)
+
+    def read_fields() -> WeatherData:
+        def deci(key: str) -> int:
+            return round(parse_number(fields[key].get()) * 10)
+
+        wind_text = fields["wind"].get().strip()
+        return WeatherData(
+            location=fields["city"].get().strip(),
+            temperature_deci_c=deci("temp"),
+            feels_like_deci_c=deci("feels"),
+            temp_min_deci_c=deci("min"),
+            temp_max_deci_c=deci("max"),
+            humidity=int(parse_number(fields["humidity"].get())),
+            wind_kph=round(parse_number(wind_text)) if wind_text else 0,
+            condition=WeatherCondition[cond_var.get()],
+        )
+
+    def run_bg(work: Callable[[], object], done: Callable[[bool, object], None]) -> None:
+        def target():
+            try:
+                result = work()
+                on_ui(lambda: done(True, result))
+            except Exception as exc:
+                on_ui(lambda exc=exc: done(False, str(exc) or exc.__class__.__name__))
+
+        threading.Thread(target=target, daemon=True).start()
+
+    def on_fetch() -> None:
+        city = fields["city"].get().strip()
+        cfg["city"] = city
+        save_config(cfg)
+        fetch_status.set("Fetching...")
+
+        def done(ok: bool, result) -> None:
+            if ok:
+                fill_fields(result)
+                fetch_status.set("Fetched, check values, then press Send")
+            else:
+                fetch_status.set(f"Fetch failed: {result}")
+
+        run_bg(lambda: fetch_weather(city), done)
+
+    def send(w: WeatherData) -> None:
+        def done(ok: bool, msg: str) -> None:
+            on_ui(lambda: log(f"Weather {w.location}: {msg}" if ok else f"Send failed: {msg}"))
+
+        ble.send_weather(w, done)
+
+    def on_send() -> None:
+        try:
+            w = read_fields()
+            encode_weather_payload(w)  # validate before sending
+        except (ValueError, KeyError) as exc:
+            messagebox.showerror(APP_NAME, f"Check the weather values: {exc}")
+            return
+        if not ble.connected:
+            messagebox.showinfo(APP_NAME, "Connect to the reader on the Reader tab first.")
+            return
+        send(w)
+
+    fetch_btn.configure(command=on_fetch)
+    send_btn.configure(command=on_send)
+
+    # Auto-send loop
+    next_auto = [0.0]
+
+    def auto_tick() -> None:
+        cfg["auto_send"] = auto_var.get()
+        try:
+            minutes = max(1, int(interval_var.get()))
+        except ValueError:
+            minutes = 1
+        cfg["auto_minutes"] = minutes
+        if auto_var.get() and ble.connected and time.monotonic() >= next_auto[0]:
+            next_auto[0] = time.monotonic() + minutes * 60
+            city = fields["city"].get().strip()
+
+            def done(ok: bool, result) -> None:
+                if ok:
+                    fill_fields(result)
+                    send(result)
+                else:
+                    log(f"Auto-send fetch failed: {result}")
+
+            run_bg(lambda: fetch_weather(city), done)
+        root.after(5000, auto_tick)
+
+    # ---- USB tab ----
+    usb = ttk.Frame(notebook, padding=10)
+    notebook.add(usb, text="USB")
+    usb_link: list[UsbLink | None] = [None]
+    port_var = tk.StringVar()
+    usb_status = tk.StringVar(value="Plug in the reader with a USB data cable and stay on its Home screen.")
+    cwd_var = tk.StringVar(value="/")
+    port_map: dict[str, str] = {}
+
+    top = ttk.Frame(usb)
+    top.pack(fill="x")
+    port_box = ttk.Combobox(top, textvariable=port_var, width=40, state="readonly")
+    port_box.pack(side="left")
+    ttk.Button(top, text="Refresh", command=lambda: refresh_ports()).pack(side="left", padx=4)
+    usb_btn = ttk.Button(top, text="Open")
+    usb_btn.pack(side="left")
+    ttk.Label(usb, textvariable=usb_status, wraplength=660).pack(anchor="w", pady=6)
+
+    nav = ttk.Frame(usb)
+    nav.pack(fill="x")
+    ttk.Button(nav, text="Up", command=lambda: go_up()).pack(side="left")
+    ttk.Entry(nav, textvariable=cwd_var).pack(side="left", fill="x", expand=True, padx=4)
+    ttk.Button(nav, text="List", command=lambda: refresh_dir()).pack(side="left")
+
+    tree_items: dict[str, RemoteEntry] = {}
+    tree = ttk.Treeview(usb, columns=("size",), height=12)
+    tree.heading("#0", text="Name")
+    tree.heading("size", text="Size")
+    tree.column("size", width=110, anchor="e")
+    tree.pack(fill="both", expand=True, pady=6)
+
+    actions = ttk.Frame(usb)
+    actions.pack(fill="x")
+    progress = ttk.Progressbar(usb, mode="determinate")
+    progress.pack(fill="x", pady=(6, 0))
+
+    def refresh_ports() -> None:
+        try:
+            ports = UsbLink.list_ports()
+        except Exception as exc:
+            usb_status.set(f"Cannot list COM ports: {exc}")
+            return
+        port_map.clear()
+        port_map.update({label: dev for dev, label in ports})
+        port_box.configure(values=list(port_map))
+        if ports and not port_var.get():
+            port_var.set(ports[0][1])
+
+    def need_link() -> UsbLink | None:
+        if usb_link[0] is None:
+            messagebox.showinfo(APP_NAME, "Open the reader's COM port first.")
+        return usb_link[0]
+
+    def usb_job(work: Callable[[UsbLink], object], done: Callable[[object], None], busy: str) -> None:
+        link = need_link()
+        if link is None:
+            return
+        usb_status.set(busy)
+
+        def finish(ok: bool, result) -> None:
+            progress.configure(value=0)
+            if ok:
+                done(result)
+            else:
+                hint = " (go to the Home screen on the reader)" if "not_on_home" in str(result) else ""
+                usb_status.set(f"Error: {result}{hint}")
+
+        run_bg(lambda: work(link), finish)
+
+    def set_progress(cur: int, total: int) -> None:
+        on_ui(lambda: progress.configure(maximum=max(total, 1), value=cur))
+
+    def on_usb_open() -> None:
+        if usb_link[0] is not None:
+            usb_link[0].close()
+            usb_link[0] = None
+            usb_btn.configure(text="Open")
+            usb_status.set("Port closed")
+            return
+        device = port_map.get(port_var.get())
+        if not device:
+            usb_status.set("Pick the reader's COM port first")
+            return
+        try:
+            usb_link[0] = UsbLink.open(device)
+        except Exception as exc:
+            usb_status.set(f"Cannot open {device}: {exc}")
+            return
+        usb_btn.configure(text="Close")
+        cfg["usb_port"] = device
+        save_config(cfg)
+
+        def done(info) -> None:
+            usb_status.set(
+                f"Connected: device {info.get('device', '?')}, firmware {info.get('firmware', '?')}, "
+                f"free heap {info.get('free', '?')} bytes"
+            )
+            refresh_dir()
+
+        usb_job(lambda link: link.status(), done, "Reading device status...")
+
+    usb_btn.configure(command=on_usb_open)
+
+    def refresh_dir() -> None:
+        path = cwd_var.get().strip() or "/"
+
+        def done(entries) -> None:
+            tree.delete(*tree.get_children())
+            tree_items.clear()
+            for e in entries:
+                iid = tree.insert("", "end", text=("[dir] " if e.is_dir else "") + e.name,
+                                  values=("" if e.is_dir else f"{e.size:,}",))
+                tree_items[iid] = e
+            usb_status.set(f"{path}: {len(entries)} items")
+
+        usb_job(lambda link: link.list_dir(path), done, f"Listing {path}...")
+
+    def selected() -> tuple[str, bool] | None:
+        sel = tree.selection()
+        entry = tree_items.get(sel[0]) if sel else None
+        return (entry.name, entry.is_dir) if entry else None
+
+    def go_up() -> None:
+        path = cwd_var.get().rstrip("/")
+        cwd_var.set(path.rsplit("/", 1)[0] or "/")
+        refresh_dir()
+
+    def on_open_item(_event=None) -> None:
+        item = selected()
+        if item and item[1]:
+            cwd_var.set(remote_join(cwd_var.get(), item[0]))
+            refresh_dir()
+
+    tree.bind("<Double-1>", on_open_item)
+
+    def on_upload() -> None:
+        files = filedialog.askopenfilenames(title="Send files to the reader")
+        if not files:
+            return
+        folder = cwd_var.get().strip() or "/"
+
+        def work(link: UsbLink):
+            for f in files:
+                data = Path(f).read_bytes()
+                link.upload(data, remote_join(folder, Path(f).name), set_progress)
+            return len(files)
+
+        usb_job(work, lambda n: (usb_status.set(f"Uploaded {n} file(s)"), refresh_dir()), "Uploading...")
+
+    def on_download() -> None:
+        item = selected()
+        if not item or item[1]:
+            messagebox.showinfo(APP_NAME, "Select a file first.")
+            return
+        target = filedialog.asksaveasfilename(initialfile=item[0])
+        if not target:
+            return
+        remote = remote_join(cwd_var.get(), item[0])
+
+        def work(link: UsbLink):
+            Path(target).write_bytes(link.download(remote, set_progress))
+            return target
+
+        usb_job(work, lambda t: usb_status.set(f"Saved {t}"), f"Downloading {item[0]}...")
+
+    def on_delete() -> None:
+        item = selected()
+        if not item:
+            return
+        kind = "folder and everything in it" if item[1] else "file"
+        if not messagebox.askyesno(APP_NAME, f"Delete the {kind} '{item[0]}' from the reader?"):
+            return
+        remote = remote_join(cwd_var.get(), item[0])
+        usb_job(lambda link: link.remove(remote), lambda _: refresh_dir(), f"Deleting {item[0]}...")
+
+    def on_mkdir() -> None:
+        from tkinter import simpledialog
+
+        name = simpledialog.askstring(APP_NAME, "New folder name:")
+        if not name:
+            return
+        remote = remote_join(cwd_var.get(), name.strip("/"))
+        usb_job(lambda link: link.mkdir(remote), lambda _: refresh_dir(), "Creating folder...")
+
+    shot_ref: list[object] = [None]
+
+    def on_screenshot() -> None:
+        def done(raw) -> None:
+            try:
+                img = screenshot_to_image(raw)
+            except ValueError as exc:
+                usb_status.set(str(exc))
+                return
+            target = filedialog.asksaveasfilename(
+                defaultextension=".png", initialfile=time.strftime("x4-%Y%m%d-%H%M%S.png")
+            )
+            if target:
+                img.save(target)
+            from PIL import ImageTk
+
+            win = tk.Toplevel(root)
+            win.title("Reader screen")
+            preview = img.convert("L").resize((240, 400))
+            shot_ref[0] = ImageTk.PhotoImage(preview)
+            ttk.Label(win, image=shot_ref[0]).pack(padx=8, pady=8)
+            usb_status.set(f"Screenshot saved to {target}" if target else "Screenshot taken")
+
+        usb_job(lambda link: link.screenshot(), done, "Taking screenshot...")
+
+    for text, cmd in (
+        ("Upload...", on_upload),
+        ("Download...", on_download),
+        ("New folder", on_mkdir),
+        ("Delete", on_delete),
+        ("Screenshot", on_screenshot),
+    ):
+        ttk.Button(actions, text=text, command=cmd).pack(side="left", padx=(0, 4))
+
+    # ---- main loop plumbing ----
+    def pump() -> None:
+        while True:
+            try:
+                fn = ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            fn()
+        root.after(50, pump)
+
+    def on_close() -> None:
+        save_config(cfg)
+        if usb_link[0] is not None:
+            usb_link[0].close()
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", on_close)
+    refresh_ports()
+    pump()
+    auto_tick()
+    root.mainloop()
+
+
+def self_check(out_path: str) -> int:
+    """Used by CI on the packaged exe: import every runtime dependency."""
+    import bleak  # noqa: F401
+    import serial.tools.list_ports  # noqa: F401
+
+    if sys.platform == "win32":
+        # bleak picks its backend lazily; import it so a frozen build fails here.
+        from bleak.backends.winrt.client import BleakClientWinRT  # noqa: F401
+        from bleak.backends.winrt.scanner import BleakScannerWinRT  # noqa: F401
+    from PIL import Image  # noqa: F401
+
+    frame = encode_weather_frame(
+        WeatherData("Hanoi", 270, 290, 240, 300, 76, WeatherCondition.CLOUDY, 12, 1789986000)
+    )
+    Path(out_path).write_text(f"ok {APP_VERSION} {frame.hex()}\n", "utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--self-check":
+        sys.exit(self_check(sys.argv[2]))
+    run_gui()

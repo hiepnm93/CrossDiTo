@@ -1,0 +1,274 @@
+"""Tests for the protocol encoders and the USB serial client.
+
+Run: uv run --with pytest --with pillow pytest windows-companion/tests
+"""
+
+import importlib.util
+import struct
+import sys
+import time
+import zlib
+from pathlib import Path
+
+import pytest
+
+_SPEC = importlib.util.spec_from_file_location(
+    "x4_companion", Path(__file__).resolve().parents[1] / "x4_companion.py"
+)
+x4 = importlib.util.module_from_spec(_SPEC)
+sys.modules["x4_companion"] = x4
+_SPEC.loader.exec_module(x4)
+
+
+# --- BLE companion protocol -------------------------------------------------
+
+
+def test_weather_frame_matches_protocol_doc_vector():
+    # Vector from docs/companion-protocol.md ("Example").
+    data = x4.WeatherData(
+        location="Hanoi",
+        temperature_deci_c=270,
+        feels_like_deci_c=290,
+        temp_min_deci_c=240,
+        temp_max_deci_c=300,
+        humidity=76,
+        condition=x4.WeatherCondition.CLOUDY,
+        wind_kph=12,
+        timestamp=1789986000,
+    )
+    expected = bytes.fromhex(
+        "01 01 00 19 02 01 0E 01 22 00 F0 01 2C 4C"
+        " 00 00 00 00 6A B1 04 D0 05 48 61 6E 6F 69 0C"
+    )
+    assert x4.encode_weather_frame(data) == expected
+
+
+def test_negative_temperature_is_twos_complement():
+    data = x4.WeatherData("X", -50, 0, 0, 0, 10)
+    payload = x4.encode_weather_payload(data)
+    assert struct.unpack(">h", payload[1:3])[0] == -50
+
+
+def test_location_truncation_keeps_utf8_boundary():
+    raw = x4.truncate_utf8("Hà Nội — 河内 河内 河内 河内", 31)
+    assert len(raw) <= 31
+    raw.decode("utf-8")  # must not raise
+
+
+def test_location_payload_lengths():
+    data = x4.WeatherData("Hà Nội — 河内", 0, 0, 0, 0, 0)
+    payload = x4.encode_weather_payload(data)
+    loc_len = payload[18]
+    assert len(payload) == 20 + loc_len
+    assert payload[19 : 19 + loc_len].decode("utf-8") == "Hà Nội — 河内"
+
+
+def test_humidity_out_of_range_rejected():
+    with pytest.raises(ValueError):
+        x4.encode_weather_payload(x4.WeatherData("X", 0, 0, 0, 0, 101))
+
+
+def test_chunking_round_trip():
+    frame = bytes(range(60))
+    parts = x4.chunk(frame, 20)
+    assert [len(p) for p in parts] == [20, 20, 20]
+    assert b"".join(parts) == frame
+
+
+def test_decode_status():
+    assert x4.decode_status(bytes([1, 1, 5])) == (1, True, 5)
+
+
+def test_wmo_mapping():
+    assert x4.wmo_to_condition(0) is x4.WeatherCondition.CLEAR
+    assert x4.wmo_to_condition(61) is x4.WeatherCondition.RAIN
+    assert x4.wmo_to_condition(1234) is x4.WeatherCondition.UNKNOWN
+
+
+def test_fetch_weather_parses_open_meteo():
+    responses = {
+        "geocoding": {"results": [{"name": "Hanoi", "latitude": 21.0, "longitude": 105.8}]},
+        "forecast": {
+            "current": {
+                "temperature_2m": 16.2,
+                "apparent_temperature": 15.4,
+                "relative_humidity_2m": 85,
+                "wind_speed_10m": 7.6,
+                "weather_code": 61,
+            },
+            "daily": {"temperature_2m_max": [17.0], "temperature_2m_min": [14.3]},
+        },
+    }
+
+    def fake_get(url: str) -> dict:
+        return responses["geocoding" if "geocoding" in url else "forecast"]
+
+    w = x4.fetch_weather("Hanoi", fake_get)
+    assert (w.temperature_deci_c, w.feels_like_deci_c, w.temp_min_deci_c, w.temp_max_deci_c) == (162, 154, 143, 170)
+    assert w.humidity == 85 and w.wind_kph == 8 and w.condition is x4.WeatherCondition.RAIN
+
+
+def test_parse_number_accepts_decimal_comma():
+    assert x4.parse_number("16,2") == pytest.approx(16.2)
+
+
+# --- USB serial client against a fake reader ---------------------------------
+
+
+class FakeReader:
+    """Minimal device side of src/network/UsbSerialFileTransfer.cpp."""
+
+    def __init__(self):
+        self.out = bytearray()  # device -> host
+        self.files: dict[str, bytes] = {"/Books/a.epub": b"hello epub"}
+        self.inbuf = bytearray()
+        self.upload = None  # (path, size, received bytearray, crc_pending)
+        self.in_waiting = 0
+
+    # pyserial-like API used by UsbLink
+    def write(self, data: bytes) -> int:
+        self.inbuf += data
+        self._process()
+        return len(data)
+
+    def read(self, n: int) -> bytes:
+        if not self.out:
+            time.sleep(0.001)
+            return b""
+        data = bytes(self.out[:n])
+        del self.out[:n]
+        return data
+
+    def flush(self):
+        pass
+
+    def reset_input_buffer(self):
+        self.out.clear()
+
+    def close(self):
+        pass
+
+    def _emit(self, text: str):
+        # Interleave a log line to prove the client filters it.
+        self.out += b"[123] [INF] noise from logger\n" + text.encode()
+
+    def _take_path(self):
+        if len(self.inbuf) < 2:
+            return None
+        n = self.inbuf[0] | (self.inbuf[1] << 8)
+        if len(self.inbuf) < 2 + n:
+            return None
+        path = bytes(self.inbuf[2 : 2 + n]).decode()
+        del self.inbuf[: 2 + n]
+        return path
+
+    def _process(self):
+        if self.upload is not None:
+            path, size, got = self.upload
+            if len(got) < size:
+                take = min(size - len(got), len(self.inbuf))
+                before = len(got)
+                got += self.inbuf[:take]
+                del self.inbuf[:take]
+                # ACK after every completed 256-byte chunk and after the final flush.
+                for boundary in range(before // 256 + 1, len(got) // 256 + 1):
+                    if boundary * 256 <= len(got):
+                        self.out.append(0x06)
+                if len(got) == size and size % 256:
+                    self.out.append(0x06)
+            if len(got) == size and len(self.inbuf) >= 4:
+                (crc,) = struct.unpack("<I", self.inbuf[:4])
+                del self.inbuf[:4]
+                self.upload = None
+                if crc == zlib.crc32(got) & 0xFFFFFFFF:
+                    self.files[path] = bytes(got)
+                    self._emit("OK\n")
+                else:
+                    self._emit("ERR:crc\n")
+            return
+
+        if self.inbuf.startswith(b"CMD:SCREENSHOT\n"):
+            del self.inbuf[:15]
+            frame = bytes([0xFF]) * 48000
+            self.out += b"SCREENSHOT_START:48000\n" + frame + b"SCREENSHOT_END\n"
+            return
+        if not self.inbuf.startswith(b"CMND") or len(self.inbuf) < 5:
+            return
+        sub = chr(self.inbuf[4])
+        rest = self.inbuf[5:]
+        self.inbuf = bytearray(rest)
+        if sub == "S":
+            self._emit("STATUS:protocol=1,device=x4pro,firmware=1.5.2,free=100,largest=50\n")
+        elif sub == "A":
+            path = self._take_path()
+            self._emit(f"DIR:{path}\nd|Notes\nf|a.epub|10|0\nEND\n")
+        elif sub == "W":
+            path = self._take_path()
+            (size,) = struct.unpack("<I", self.inbuf[:4])
+            del self.inbuf[:4]
+            self.upload = (path, size, bytearray())
+            self._emit("READY\n")
+            self._process()
+        elif sub == "T":
+            path = self._take_path()
+            data = self.files.get(path)
+            if data is None:
+                self._emit("ERR:fopen\n")
+                return
+            self._emit("READY\n")
+            self.out += struct.pack("<I", len(data)) + data + struct.pack("<I", zlib.crc32(data))
+        elif sub == "R":
+            path = self._take_path()
+            self._emit("OK\n" if self.files.pop(path, None) is not None else "ERR:not_found\n")
+        elif sub == "K":
+            self._take_path()
+            self._emit("OK\n")
+
+
+@pytest.fixture
+def link():
+    return x4.UsbLink(FakeReader())
+
+
+def test_usb_status(link):
+    info = link.status()
+    assert info["device"] == "x4pro" and info["firmware"] == "1.5.2"
+
+
+def test_usb_list(link):
+    entries = link.list_dir("/Books")
+    assert [(e.name, e.is_dir, e.size) for e in entries] == [("Notes", True, 0), ("a.epub", False, 10)]
+
+
+@pytest.mark.parametrize("size", [0, 1, 255, 256, 257, 1000, 4096])
+def test_usb_upload_sizes(link, size):
+    data = bytes((i * 7) & 0xFF for i in range(size))
+    link.upload(data, "/Books/new.bin")
+    assert link.port.files["/Books/new.bin"] == data
+
+
+def test_usb_download(link):
+    assert link.download("/Books/a.epub") == b"hello epub"
+
+
+def test_usb_errors_surface(link):
+    with pytest.raises(x4.UsbError, match="not_found"):
+        link.remove("/missing")
+    with pytest.raises(x4.UsbError, match="fopen"):
+        link.download("/missing")
+
+
+def test_usb_screenshot(link):
+    raw = link.screenshot()
+    img = x4.screenshot_to_image(raw)
+    assert img.size == (480, 800)
+
+
+def test_remote_join():
+    assert x4.remote_join("/", "a") == "/a"
+    assert x4.remote_join("/Books/", "a") == "/Books/a"
+
+
+def test_esp_rom_crc_matches_zlib_for_check_vector():
+    # esp_rom_crc32_le(0, "123456789", 9) is the standard CRC-32 check value.
+    assert zlib.crc32(b"123456789") == 0xCBF43926

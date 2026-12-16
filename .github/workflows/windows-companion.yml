@@ -1,0 +1,35 @@
+name: Windows Companion
+
+on:
+  push:
+    paths:
+      - "windows-companion/**"
+      - ".github/workflows/windows-companion.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Unit tests
+        run: uv run --no-project --python 3.12 --with pytest --with pillow pytest -q windows-companion/tests
+      - name: Build exe
+        shell: cmd
+        run: windows-companion\build-exe.bat
+      - name: Smoke test packaged exe
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "selfcheck.txt"
+          $p = Start-Process -FilePath windows-companion\dist\CrossDiTo-Companion.exe -ArgumentList "--self-check", "`"$out`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "self-check exit code $($p.ExitCode)" }
+          Get-Content $out
+          if (-not (Select-String -Path $out -Pattern "^ok ")) { throw "self-check failed" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CrossDiTo-Companion-windows
+          path: windows-companion/dist/CrossDiTo-Companion.exe
