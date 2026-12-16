@@ -282,3 +282,26 @@ def test_remote_frames_match_firmware_vector():
 def test_remote_frame_rejects_unknown_command():
     with pytest.raises(ValueError):
         x4.encode_remote_frame(3)
+
+
+def test_normalize_ble_address_accepts_common_forms():
+    assert x4.normalize_ble_address("aa:bb:cc:dd:ee:ff") == "AA:BB:CC:DD:EE:FF"
+    assert x4.normalize_ble_address("AA-BB-CC-DD-EE-FF") == "AA:BB:CC:DD:EE:FF"
+    assert x4.normalize_ble_address(" aabbccddeeff ") == "AA:BB:CC:DD:EE:FF"
+    assert x4.normalize_ble_address("AA BB CC DD EE FF") == "AA:BB:CC:DD:EE:FF"
+
+
+def test_normalize_ble_address_rejects_bad_input():
+    assert x4.normalize_ble_address("") is None
+    assert x4.normalize_ble_address(None) is None
+    assert x4.normalize_ble_address("AA:BB:CC:DD:EE") is None
+    assert x4.normalize_ble_address("GG:BB:CC:DD:EE:FF") is None
+
+
+def test_describe_seen_devices_orders_by_signal():
+    text = x4.describe_seen_devices([("11:11:11:11:11:11", None, -90), ("22:22:22:22:22:22", "Phone", -40)])
+    lines = text.splitlines()
+    assert "none named" in lines[0]
+    assert lines[1].strip().startswith("22:22:22:22:22:22")
+    assert "(no name)" in lines[2]
+    assert "no Bluetooth LE devices" in x4.describe_seen_devices([])

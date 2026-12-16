@@ -48,8 +48,10 @@ and run the USB client against a fake reader.
 ## Notes
 
 - Bluetooth: the reader advertises only while the Phone Companion screen is
-  open. The last address is saved in `%APPDATA%\CrossDiTo Companion\config.json`
-  and used when a scan misses the name.
+  open. If the scan can't find it, type the address shown on that screen into
+  the Reader address box; it is saved in `%APPDATA%\CrossDiTo Companion\config.json`.
+  When nothing matches, the log lists every device the scan saw. The reader
+  takes one connection at a time, so a connected phone hides it from the PC.
 - USB: close any serial monitor (PlatformIO, the web flasher) first; only one
   program can hold the COM port. File commands answer `ERR:not_on_home`
   unless the reader is on its Home screen.

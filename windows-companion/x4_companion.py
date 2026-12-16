@@ -26,6 +26,7 @@ import asyncio
 import json
 import os
 import queue
+import re
 import struct
 import sys
 import threading
@@ -39,7 +40,7 @@ from pathlib import Path
 from typing import Callable
 
 APP_NAME = "CrossDiTo Companion for Windows"
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.2.1"
 
 # ---------------------------------------------------------------------------
 # Companion protocol v1 (BLE) - mirror of android-companion CompanionProtocol.kt
@@ -159,6 +160,36 @@ def chunk(frame: bytes, size: int = SAFE_CHUNK_SIZE) -> list[bytes]:
     if size <= 0:
         raise ValueError("chunk size must be positive")
     return [frame[i : i + size] for i in range(0, len(frame), size)]
+
+
+_HEX12 = re.compile(r"[0-9A-F]{12}")
+
+
+def normalize_ble_address(text: str | None) -> str | None:
+    """Return a Bluetooth address as AA:BB:CC:DD:EE:FF, or None when empty or malformed.
+
+    Accepts colons, dashes, spaces or no separators, in any case.
+    """
+    if not text:
+        return None
+    digits = re.sub(r"[\s:\-]", "", text).upper()
+    if not _HEX12.fullmatch(digits):
+        return None
+    return ":".join(digits[i : i + 2] for i in range(0, 12, 2))
+
+
+def describe_seen_devices(seen: list[tuple[str, str | None, int | None]], limit: int = 15) -> str:
+    """Format (address, name, rssi) tuples, strongest first, for the log."""
+    if not seen:
+        return "Scan saw no Bluetooth LE devices at all. Check that Bluetooth is on in Windows."
+    ordered = sorted(seen, key=lambda d: d[2] if d[2] is not None else -999, reverse=True)
+    lines = [f"Scan saw {len(seen)} device(s), none named {DEVICE_NAME}:"]
+    for address, name, rssi in ordered[:limit]:
+        rssi_text = f"{rssi} dBm" if rssi is not None else "? dBm"
+        lines.append(f"  {address}  {name or '(no name)'}  {rssi_text}")
+    if len(ordered) > limit:
+        lines.append(f"  ... and {len(ordered) - limit} more")
+    return "\n".join(lines)
 
 
 def decode_status(value: bytes) -> tuple[int, bool, int]:
@@ -282,21 +313,36 @@ class BleLink:
         await self._disconnect()
         self._on_state("scanning", f"Scanning for {DEVICE_NAME}...")
 
+        wanted = normalize_ble_address(saved_address)
+
         def match(device, adv) -> bool:
             uuids = [u.lower() for u in (adv.service_uuids or [])]
-            return device.name == DEVICE_NAME or adv.local_name == DEVICE_NAME or SERVICE_UUID in uuids
+            return (
+                device.name == DEVICE_NAME
+                or adv.local_name == DEVICE_NAME
+                or SERVICE_UUID in uuids
+                or (wanted is not None and (device.address or "").upper() == wanted)
+            )
 
-        target = await BleakScanner.find_device_by_filter(match, timeout=12.0)
-        if target is None and saved_address:
+        found = await BleakScanner.discover(timeout=10.0, return_adv=True)
+        target = None
+        seen: list[tuple[str, str | None, int | None]] = []
+        for device, adv in found.values():
+            seen.append((device.address, adv.local_name or device.name, adv.rssi))
+            if target is None and match(device, adv):
+                target = device
+        if target is None:
+            self._on_state("scan-report", describe_seen_devices(seen))
+        if target is None and wanted:
             # The reader advertises only while its Phone Companion screen is open, or
-            # while a book is open with Bluetooth Page Turn on; a saved address still
-            # helps when the scan misses the name.
-            self._on_state("connecting", f"Scan found nothing, trying saved address {saved_address}...")
-            target = saved_address
+            # while a book is open with Bluetooth Page Turn on; the typed address still
+            # helps when Windows misses the name in the advertisement.
+            self._on_state("connecting", f"Scan did not find {DEVICE_NAME}, trying address {wanted}...")
+            target = wanted
         if target is None:
             raise RuntimeError(
-                f"{DEVICE_NAME} not found. Open Home > Phone Companion on the reader, or open a book with "
-                "Settings > Controls > Bluetooth Page Turn on, and keep it near the PC."
+                f"{DEVICE_NAME} not found. Open Home > Phone Companion on the reader, type the address it "
+                "shows into the Reader address box, and make sure your phone is not connected to it."
             )
 
         address = target if isinstance(target, str) else target.address
@@ -640,7 +686,7 @@ def run_gui() -> None:
     notebook.add(reader, text="Reader")
 
     status_var = tk.StringVar(value="Disconnected")
-    address_var = tk.StringVar(value=cfg.get("ble_address") or "No reader paired yet")
+    address_var = tk.StringVar(value=cfg.get("ble_address") or "")
     auto_var = tk.BooleanVar(value=bool(cfg.get("auto_send", False)))
     interval_var = tk.StringVar(value=str(cfg.get("auto_minutes", 1)))
 
@@ -650,7 +696,16 @@ def run_gui() -> None:
         "Settings > Controls > Bluetooth Page Turn on",
     ).pack(anchor="w")
     ttk.Label(reader, textvariable=status_var, font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(6, 0))
-    ttk.Label(reader, textvariable=address_var).pack(anchor="w")
+    address_row = ttk.Frame(reader)
+    address_row.pack(anchor="w", pady=(6, 0))
+    ttk.Label(address_row, text="Reader address (optional):").pack(side="left")
+    ttk.Entry(address_row, textvariable=address_var, width=20).pack(side="left", padx=6)
+    ttk.Label(
+        reader,
+        text="Copy the address from the reader's Phone Companion screen if the scan can't find it. "
+        "The reader takes one connection at a time, so turn off Bluetooth on your phone first.",
+        wraplength=560,
+    ).pack(anchor="w")
     connect_btn = ttk.Button(reader, text="Connect")
     connect_btn.pack(anchor="w", pady=8)
 
@@ -681,9 +736,9 @@ def run_gui() -> None:
 
     def on_ble_state(state: str, message: str) -> None:
         def apply():
-            status_var.set(message)
+            status_var.set(message.splitlines()[0] if message else message)
             connect_btn.configure(text="Disconnect" if ble.connected else "Connect")
-            if state in ("ready", "disconnected", "error"):
+            if state in ("ready", "disconnected", "error", "scan-report"):
                 log(message)
 
         on_ui(apply)
@@ -694,6 +749,11 @@ def run_gui() -> None:
         if ble.connected:
             ble.disconnect(lambda ok, msg: on_ui(lambda: on_ble_state("disconnected", msg)))
             return
+        typed = address_var.get().strip()
+        address = normalize_ble_address(typed)
+        if typed and address is None:
+            status_var.set("Reader address should look like AA:BB:CC:DD:EE:FF")
+            return
         connect_btn.configure(state="disabled")
 
         def done(ok: bool, msg: str) -> None:
@@ -702,7 +762,7 @@ def run_gui() -> None:
                 if ok:
                     cfg["ble_address"] = msg
                     save_config(cfg)
-                    address_var.set(f"Reader address: {msg}")
+                    address_var.set(msg)
                 else:
                     status_var.set(f"Connect failed: {msg}")
                     log(f"Connect failed: {msg}")
@@ -710,7 +770,7 @@ def run_gui() -> None:
 
             on_ui(apply)
 
-        ble.connect(cfg.get("ble_address"), done)
+        ble.connect(address, done)
 
     connect_btn.configure(command=on_connect)
 
