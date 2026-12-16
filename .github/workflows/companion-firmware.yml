@@ -76,3 +76,52 @@ jobs:
           name: CrossDiTo-x4-pro-companion
           path: .pio/build/x4-pro/CrossDiTo-*.bin
           if-no-files-found: error
+
+  # Boots the app in the desktop simulator (X4 Pro profile, SDL dummy video)
+  # and runs the smoke test, so a merge can be checked before flashing.
+  simulator-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "latest"
+          enable-cache: true
+
+      - name: Install simulator libraries
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libsdl2-dev libssl-dev libwolfssl-dev pkg-config
+
+      - name: Cache PlatformIO packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: ${{ runner.os }}-platformio-sim-${{ hashFiles('platformio.ini') }}
+          restore-keys: |
+            ${{ runner.os }}-platformio-sim-
+
+      - name: Install PlatformIO Core
+        run: uv pip install --system -U https://github.com/pioarduino/platformio-core/archive/refs/tags/v6.1.19.zip
+
+      - name: X4 Pro simulator smoke test
+        run: |
+          set -euo pipefail
+          python3 scripts/run_simulator_smoke_test.py --env x4-pro-simulator 2>&1 | tee simulator-smoke.log
+
+      - name: Upload simulator log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: simulator-smoke-log
+          path: simulator-smoke.log
+          if-no-files-found: ignore
