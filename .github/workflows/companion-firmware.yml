@@ -16,6 +16,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          # Several upstream test targets compile freeink-sdk sources.
+          submodules: true
       - name: Companion native tests
         run: |
           set -euo pipefail
