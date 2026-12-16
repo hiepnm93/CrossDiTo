@@ -80,7 +80,9 @@ jobs:
   # Boots the app in the desktop simulator (X4 Pro profile, SDL dummy video)
   # and runs the smoke test, so a merge can be checked before flashing.
   simulator-smoke:
-    runs-on: ubuntu-latest
+    # Newer runner images default C to C23, where the QRCode library's
+    # `typedef bool` no longer compiles.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
         with:
