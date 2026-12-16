@@ -133,9 +133,30 @@ def _patch_decoder(source_path):
     return True
 
 
+# The library only skips its Arduino millis()/delay() frame pacing for macOS
+# (__MACH__) or a custom __LINUX__ define, so Linux simulator builds fail.
+TIMING_GUARD_RE = re.compile(r"#if !defined\( __MACH__ \) && !defined\( __LINUX__ \)[ \t]*$", re.MULTILINE)
+TIMING_GUARD_NEW = "#if !defined( __MACH__ ) && !defined( __LINUX__ ) && !defined( __linux__ )"
+
+
+def _patch_timing_guard(source_path):
+    if not os.path.isfile(source_path):
+        return True
+    with open(source_path, "r", encoding="utf-8") as file:
+        original = file.read()
+    text = TIMING_GUARD_RE.sub(TIMING_GUARD_NEW, original)
+    if text != original:
+        with open(source_path, "w", encoding="utf-8") as file:
+            file.write(text)
+        print("Patched AnimatedGIF frame timing guard for Linux")
+    return True
+
+
 def patch_library(library_path):
-    return _patch_header(os.path.join(library_path, "src", "AnimatedGIF.h")) and _patch_decoder(
-        os.path.join(library_path, "src", "gif.inl")
+    return (
+        _patch_header(os.path.join(library_path, "src", "AnimatedGIF.h"))
+        and _patch_decoder(os.path.join(library_path, "src", "gif.inl"))
+        and _patch_timing_guard(os.path.join(library_path, "src", "AnimatedGIF.cpp"))
     )
 
 
