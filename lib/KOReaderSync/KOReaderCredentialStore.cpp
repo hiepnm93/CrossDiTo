@@ -4,8 +4,6 @@
 #include <MD5Builder.h>
 #include <ObfuscationUtils.h>
 
-#include <utility>
-
 namespace {
 // Default sync server URL. crosspoint-sync speaks the full KOSync protocol, so
 // pointing at any other kosync server (e.g. https://sync.koreader.rocks:443)
@@ -17,37 +15,31 @@ constexpr char DEFAULT_SERVER_URL[] = "https://sync.crosspointreader.com";
 constexpr char LEGACY_DEFAULT_SERVER_URL[] = "https://sync.koreader.rocks:443";
 
 // Bumped when a change to defaults would alter behavior for existing configs.
-constexpr uint8_t CONFIG_VERSION = 2;
+constexpr uint8_t CONFIG_VERSION = 3;
 }  // namespace
-
-void KOReaderCredentialStore::ensureLoaded() const {
-  if (loadState.load(std::memory_order_acquire) == 2) return;
-  const_cast<KOReaderCredentialStore*>(this)->loadFromFile();
-}
-
-bool KOReaderCredentialStore::loadFromFile() {
-  uint8_t expected = 0;
-  if (loadState.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
-    loadSucceeded = PersistableStore<KOReaderCredentialStore>::loadFromFile();
-    loadState.store(2, std::memory_order_release);
-    return loadSucceeded;
-  }
-  while (loadState.load(std::memory_order_acquire) == 1) delay(1);
-  return loadSucceeded;
-}
-
-bool KOReaderCredentialStore::saveToFile() const {
-  ensureLoaded();
-  return PersistableStore<KOReaderCredentialStore>::saveToFile();
-}
 
 void KOReaderCredentialStore::toJson(JsonDocument& doc) const {
   doc["cfgVersion"] = CONFIG_VERSION;
+  // Serialize fields directly: public getters lazy-load and saveToFile() already
+  // holds the store mutex. Calling a getter here could recursively load while locked.
   doc["username"] = username;
   doc["password_obf"] = obfuscation::obfuscateToBase64(password);
   doc["serverUrl"] = serverUrl;
+  doc["serverType"] = static_cast<uint8_t>(serverType);
+  auto headers = doc["headers"].to<JsonArray>();
+  for (const auto& header : customHeaders) {
+    auto entry = headers.add<JsonObject>();
+    entry["name"] = header.name;
+    entry["value_obf"] = obfuscation::obfuscateToBase64(header.value);
+  }
   doc["matchMethod"] = static_cast<uint8_t>(matchMethod);
   doc["sendMetadata"] = sendMetadata;
+  doc["syncStats"] = syncStats;
+  doc["syncClippings"] = syncClippings;
+  if (serverSupport != SyncServerSupport::UNKNOWN && !serverSupportUrl.empty()) {
+    doc["serverSupport"] = static_cast<uint8_t>(serverSupport);
+    doc["serverSupportUrl"] = serverSupportUrl;
+  }
   doc["syncBehavior"] = static_cast<uint8_t>(syncBehavior);
 }
 
@@ -68,41 +60,64 @@ bool KOReaderCredentialStore::fromJson(JsonVariantConst doc) {
     LOG_ERR("KRS", "Ignoring unreadable KOReader password");
   }
 
-  username = std::move(user);
-  password = std::move(pass);
-  serverUrl = doc["serverUrl"] | "";
+  setCredentials(user, pass);
+  setServerUrl(doc["serverUrl"] | "");
 
   // The default server changed in config v2 (sync.koreader.rocks -> crosspoint-sync).
   // A pre-v2 config with credentials and no explicit URL was actively syncing
   // against the old default — pin that URL so the upgrade doesn't switch servers
   // out from under the user. Fresh setups get the new default.
   const uint8_t cfgVersion = doc["cfgVersion"] | (uint8_t)1;
-  if (cfgVersion < CONFIG_VERSION) {
-    if (serverUrl.empty() && !username.empty() && !password.empty()) {
+  if (cfgVersion < 2) {
+    if (getServerUrl().empty() && hasCredentials()) {
       LOG_DBG("KRS", "Pre-v2 config used the old default server; pinning %s", LEGACY_DEFAULT_SERVER_URL);
-      serverUrl = LEGACY_DEFAULT_SERVER_URL;
+      setServerUrl(LEGACY_DEFAULT_SERVER_URL);
     }
     needsResave = true;  // stamp cfgVersion so this migration runs once
   }
 
+  const auto type = doc["serverType"];
+  if (cfgVersion < 3 || type.isNull()) {
+    serverType = usesCrossPointSyncServer() ? KOReaderServerType::CROSSPOINT : KOReaderServerType::KOSYNC;
+    needsResave = true;
+  } else if (type.is<unsigned>() && type.as<unsigned>() <= 2) {
+    serverType = static_cast<KOReaderServerType>(type.as<unsigned>());
+  } else {
+    serverType = KOReaderServerType::KOSYNC;
+    needsResave = true;
+  }
+  customHeaders = {};
+  size_t headerIndex = 0;
+  for (JsonObjectConst entry : doc["headers"].as<JsonArrayConst>()) {
+    if (headerIndex == customHeaders.size()) break;
+    setCustomHeader(headerIndex++, entry["name"] | "", obfuscation::deobfuscateFromBase64(entry["value_obf"] | ""));
+  }
+
   uint8_t method = doc["matchMethod"] | (uint8_t)0;
   if (method <= static_cast<uint8_t>(DocumentMatchMethod::BINARY)) {
-    matchMethod = static_cast<DocumentMatchMethod>(method);
+    setMatchMethod(static_cast<DocumentMatchMethod>(method));
   } else {
     LOG_DBG("KRS", "Invalid matchMethod %u in JSON, resetting to FILENAME", method);
-    matchMethod = DocumentMatchMethod::FILENAME;
+    setMatchMethod(DocumentMatchMethod::FILENAME);
   }
-  sendMetadata = doc["sendMetadata"] | false;
+  setSendMetadata(doc["sendMetadata"] | usesCrossPointSyncServer());
+  setSyncStats(doc["syncStats"] | false);
+  setSyncClippings(doc["syncClippings"] | false);
+  const uint8_t support = doc["serverSupport"] | (uint8_t)0;
+  serverSupportUrl = doc["serverSupportUrl"] | "";
+  serverSupport = support <= static_cast<uint8_t>(SyncServerSupport::UNSUPPORTED)
+                      ? static_cast<SyncServerSupport>(support)
+                      : SyncServerSupport::UNKNOWN;
 
   const JsonVariantConst behaviorValue = doc["syncBehavior"];
   const bool missingBehavior = behaviorValue.isNull();
   uint8_t behavior = behaviorValue | static_cast<uint8_t>(KOReaderSyncBehavior::ASK_EVERY_TIME);
   if (behavior <= static_cast<uint8_t>(KOReaderSyncBehavior::SMART)) {
-    syncBehavior = static_cast<KOReaderSyncBehavior>(behavior);
+    setSyncBehavior(static_cast<KOReaderSyncBehavior>(behavior));
     needsResave = needsResave || missingBehavior;
   } else {
     LOG_DBG("KRS", "Invalid syncBehavior %u in JSON, resetting to ASK_EVERY_TIME", behavior);
-    syncBehavior = KOReaderSyncBehavior::ASK_EVERY_TIME;
+    setSyncBehavior(KOReaderSyncBehavior::ASK_EVERY_TIME);
     needsResave = true;
   }
 
@@ -118,16 +133,6 @@ void KOReaderCredentialStore::setCredentials(const std::string& user, const std:
   ensureLoaded();
   username = user;
   password = pass;
-}
-
-const std::string& KOReaderCredentialStore::getUsername() const {
-  ensureLoaded();
-  return username;
-}
-
-const std::string& KOReaderCredentialStore::getPassword() const {
-  ensureLoaded();
-  return password;
 }
 
 std::string KOReaderCredentialStore::getMd5Password() const {
@@ -150,21 +155,9 @@ bool KOReaderCredentialStore::hasCredentials() const {
   return !username.empty() && !password.empty();
 }
 
-void KOReaderCredentialStore::clearCredentials() {
-  ensureLoaded();
-  username.clear();
-  password.clear();
-  saveToFile();
-}
-
 void KOReaderCredentialStore::setServerUrl(const std::string& url) {
   ensureLoaded();
   serverUrl = url;
-}
-
-const std::string& KOReaderCredentialStore::getServerUrl() const {
-  ensureLoaded();
-  return serverUrl;
 }
 
 std::string KOReaderCredentialStore::getBaseUrl() const {
@@ -189,24 +182,56 @@ std::string KOReaderCredentialStore::getBaseUrl() const {
 
 bool KOReaderCredentialStore::usesCrossPointSyncServer() const { return getBaseUrl() == DEFAULT_SERVER_URL; }
 
+SyncServerSupport KOReaderCredentialStore::getServerSupport() const {
+  ensureLoaded();
+  const std::string base = getBaseUrl();
+  if (base == DEFAULT_SERVER_URL) return SyncServerSupport::SUPPORTED;
+  // A changed URL (from the device or the web portal) invalidates what was learned.
+  return base == serverSupportUrl ? serverSupport : SyncServerSupport::UNKNOWN;
+}
+
+void KOReaderCredentialStore::setServerSupport(const SyncServerSupport support) {
+  ensureLoaded();
+  std::string base = getBaseUrl();
+  if (base == DEFAULT_SERVER_URL) return;  // Always supported; nothing to learn or persist.
+  if (support == serverSupport && base == serverSupportUrl) return;
+  serverSupport = support;
+  serverSupportUrl = std::move(base);
+  LOG_INF("KRS", "Sync server extensions: %s",
+          support == SyncServerSupport::SUPPORTED     ? "supported"
+          : support == SyncServerSupport::UNSUPPORTED ? "unsupported"
+                                                      : "unknown");
+  if (!saveToFile()) LOG_ERR("KRS", "Cannot save sync server support");
+}
+
+bool KOReaderCredentialStore::getSyncStats() const {
+  ensureLoaded();
+  return syncStats && getServerSupport() != SyncServerSupport::UNSUPPORTED;
+}
+
+bool KOReaderCredentialStore::getSyncClippings() const {
+  ensureLoaded();
+  return syncClippings && getServerSupport() != SyncServerSupport::UNSUPPORTED;
+}
+
+void KOReaderCredentialStore::setSyncStats(const bool enabled) {
+  ensureLoaded();
+  syncStats = enabled;
+}
+
+void KOReaderCredentialStore::setSyncClippings(const bool enabled) {
+  ensureLoaded();
+  syncClippings = enabled;
+}
+
 void KOReaderCredentialStore::setMatchMethod(DocumentMatchMethod method) {
   ensureLoaded();
   matchMethod = method;
 }
 
-DocumentMatchMethod KOReaderCredentialStore::getMatchMethod() const {
-  ensureLoaded();
-  return matchMethod;
-}
-
 void KOReaderCredentialStore::setSendMetadata(bool enabled) {
   ensureLoaded();
   sendMetadata = enabled;
-}
-
-bool KOReaderCredentialStore::getSendMetadata() const {
-  ensureLoaded();
-  return sendMetadata;
 }
 
 void KOReaderCredentialStore::setSyncBehavior(KOReaderSyncBehavior behavior) {
@@ -217,7 +242,17 @@ void KOReaderCredentialStore::setSyncBehavior(KOReaderSyncBehavior behavior) {
   syncBehavior = behavior;
 }
 
-KOReaderSyncBehavior KOReaderCredentialStore::getSyncBehavior() const {
+void KOReaderCredentialStore::setServerType(KOReaderServerType type) {
   ensureLoaded();
-  return syncBehavior;
+  serverType = static_cast<unsigned>(type) <= 2 ? type : KOReaderServerType::KOSYNC;
+}
+
+bool KOReaderCredentialStore::setCustomHeader(size_t index, const std::string& name, const std::string& value) {
+  ensureLoaded();
+  if (index >= customHeaders.size() || !isValidHttpHeader(name, value)) {
+    LOG_ERR("KRS", "Invalid custom HTTP header");
+    return false;
+  }
+  customHeaders[index] = {name, name.empty() ? std::string{} : value};
+  return true;
 }

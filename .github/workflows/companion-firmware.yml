@@ -5,7 +5,7 @@ name: Companion firmware build
 # artifact for manual flashing.
 on:
   push:
-    branches: [feat/windows-companion]
+    branches: [feat/windows-companion, "merge/**"]
   workflow_dispatch:
 
 permissions:
@@ -16,12 +16,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - name: Companion protocol tests
+      - name: Companion native tests
         run: |
           set -euo pipefail
           cmake -S test -B build-tests -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-tests --target CompanionProtocolTest -j
+          cmake --build build-tests --target CompanionProtocolTest HomeCarouselTouchTest -j
           ./build-tests/companion_protocol/CompanionProtocolTest
+          ./build-tests/home_carousel_touch/HomeCarouselTouchTest
 
   build:
     runs-on: ubuntu-latest

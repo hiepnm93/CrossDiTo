@@ -2,14 +2,9 @@
 
 #include <Arduino.h>
 #include <InputManager.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/semphr.h>
 
 #include "AppCapabilities.h"
-
-#ifndef CROSSDITO_INPUT_IDLE_WAIT
-#define CROSSDITO_INPUT_IDLE_WAIT 0
-#endif
+#include "ButtonInputBuffer.h"
 
 // Display SPI pins (custom pins for XteinkX4, not hardware SPI defaults)
 #define EPD_SCLK 8   // SPI Clock
@@ -28,13 +23,9 @@
 class HalGPIO {
 #if CROSSPOINT_EMULATED == 0
   InputManager inputMgr;
-#if CROSSDITO_INPUT_IDLE_WAIT
-  // Fixed storage avoids heap churn and remains in internal DRAM so the ISR
-  // can safely signal it while flash cache or PSRAM are unavailable.
-  StaticSemaphore_t inputWakeSemaphoreStorage{};
-  SemaphoreHandle_t inputWakeSemaphore = nullptr;
-  static void IRAM_ATTR signalInputWake(void* context);
-  void attachInputWakeInterrupts();
+  ButtonInputBuffer::Frame buttonFrame;
+#if FREEINK_DEVICE_X4PRO
+  void armLightSleepInputWake();
 #endif
 #endif
 
@@ -104,11 +95,15 @@ class HalGPIO {
 
   // Button input methods
   void update();
-  // Block the main task until an input edge or timeout. This gives FreeRTOS a
-  // real idle window for dynamic frequency scaling and automatic light sleep.
-  void waitForActivity(unsigned long timeoutMs);
-  // Earliest mandatory input-service deadline if no GPIO edge arrives.
-  unsigned long nextInputServiceDelayMs(unsigned long maxDelayMs) const;
+  void startButtonCapture();
+  void stopButtonCapture();
+  bool prepareForDeepSleep();
+  bool hasToggleSwitch() const;
+  bool isToggleSwitchOn() const;
+  uint32_t buttonSampleTime() const;
+  bool hasPendingButtonInput() const;
+  // Returns early on a hardware input edge; retains timed polling as fallback.
+  bool waitForInput(uint32_t timeoutMs);
   bool isPressed(uint8_t buttonIndex) const;
   bool wasPressed(uint8_t buttonIndex) const;
   bool wasAnyPressed() const;
@@ -155,12 +150,15 @@ class HalGPIO {
 #endif
   void setSharedConfirmPowerShortPressEmitsPower(bool enabled);
 
-  // Verify that the physical power button remains held through input debounce.
-  // A device configured to sleep on a short power press can wake on that same
-  // short press, which has normally ended before firmware reaches this check.
+#if FREEINK_DEVICE_PICCO && !defined(SIMULATOR)
+  bool isPowerButtonPhysicallyPressed() const { return inputMgr.isPowerButtonPhysicallyPressed(); }
+#endif
+
+  // Verify the physical power button through debounce, then require a long
+  // hold when the saved shortcut does not permit short-press wake.
   // Returns true if verification succeeded, false if device should return to sleep.
   // Should only be called when wakeup reason is PowerButton.
-  bool verifyPowerButtonWakeup(bool shortPressWakes);
+  bool verifyPowerButtonWakeup(bool shortPressWakes, uint16_t longHoldMs);
 
   // Check if USB is connected
   bool isUsbConnected() const;

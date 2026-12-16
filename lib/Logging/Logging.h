@@ -2,6 +2,9 @@
 
 #include <Arduino.h>
 #include <BoardConfig.h>
+#if defined(ARDUINO_ARCH_ESP32) && !defined(SIMULATOR)
+#include <SerialTransport.h>
+#endif
 
 #include <string>
 
@@ -32,6 +35,12 @@ serial transport and won't trigger deprecation warnings.
 
 static auto& logSerial = BoardConfig::serialTransport();
 #define LOG_SERIAL_HAS_TX_TIMEOUT FREEINK_SERIAL_HAS_TX_TIMEOUT
+
+inline void serviceSerialTx() {
+#if defined(ARDUINO_ARCH_ESP32) && !defined(SIMULATOR)
+  BoardConfig::serviceSerialTx();
+#endif
+}
 
 void logPrintf(const char* level, const char* origin, const char* format, ...);
 
@@ -70,6 +79,8 @@ bool isLogSerialTransportStarted();
 
 std::string getLastLogs();
 void clearLastLogs();
+// Serial output continues while retained pre-crash logs are protected during startup.
+void pauseLogRetention(bool paused);
 // Validates the RTC log state (magic word + logHead range). Returns true if
 // corruption was detected (magic mismatch or logHead out of range), meaning
 // logMessages is untrusted garbage. Callers should call clearLastLogs() when

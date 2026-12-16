@@ -19,6 +19,8 @@ int main() {
   put("/.fonts/Bitmap/Bitmap_14.cpfont", "bitmap14");
   put("/fonts/Bitmap/Bitmap_22.cpfont", "shadowed");
   put("/fonts/Other/Other_12.cpfont", "other");
+  put("/.fonts/Vector/Vector-Regular.OTF", "Vector 0");
+  put("/.fonts/Vector/Vector-Bold.ttf", "Vector 1");
   // An empty/invalid hidden family must not hide a valid visible install.
   std::filesystem::create_directories(testRoot + "/.fonts/Fallback");
   put("/fonts/Fallback/Fallback_16.cpfont", "fallback");
@@ -32,12 +34,32 @@ int main() {
   put("/fonts/AfterEmpty/AfterEmpty_18.cpfont", "after-empty");
   SdCardFontRegistry registry;
   assert(registry.loadNames());
+  // Discovery releases its 128-entry scratch reservation before returning.
+  assert(registry.getFamilies().capacity() == registry.getFamilies().size());
   assert(Storage.exists(fontcatalog::Path));
   assert(!registry.needsRefresh());
   const auto steps = directorySteps;
   registry.clear();
   assert(registry.loadNames());
   assert(directorySteps == steps);
+  assert(registry.getFamilies().capacity() == registry.getFamilies().size());
+  // A catalog written before CFF support must be rescanned even when the
+  // directory names and file sizes have not changed.
+  {
+    std::fstream index(testRoot + fontcatalog::Path, std::ios::binary | std::ios::in | std::ios::out);
+    constexpr uint32_t previousVersion = 1;
+    index.seekp(offsetof(fontcatalog::Header, version));
+    index.write(reinterpret_cast<const char*>(&previousVersion), sizeof(previousVersion));
+  }
+  registry.clear();
+  assert(registry.loadNames());
+  assert(directorySteps > steps);
+  {
+    std::ifstream index(testRoot + fontcatalog::Path, std::ios::binary);
+    fontcatalog::Header header;
+    index.read(reinterpret_cast<char*>(&header), sizeof(header));
+    assert(index && header.version == fontcatalog::Version);
+  }
   for (const auto& family : registry.getFamilies()) assert(family.files.empty());
   const auto* bitmap = registry.findFamily("Bitmap");
   assert(bitmap && bitmap->availableSizes() == std::vector<uint8_t>({10, 14}));
@@ -51,8 +73,13 @@ int main() {
   bitmap->releaseDetails();
   assert(bitmap->files.empty());
   assert(bitmap->availableSizes() == std::vector<uint8_t>({10, 14}));
+  const auto* vector = registry.findFamily("Vector");
+  assert(vector && vector->isScalable() && vector->files.size() == 2);
+  vector->releaseDetails();
+  assert(vector->files.empty());
   for (const auto& family : registry.getFamilies())
     if (family.name != "Bitmap") assert(family.files.empty());
+
   // External additions/removals are detected at the next metadata boundary.
   put("/.fonts/Bitmap/Bitmap_15.cpfont", "bitmap15");
   assert(registry.loadNames(true));
@@ -109,7 +136,7 @@ int main() {
     put(path, "font");
   }
   assert(registry.loadNames(true));
-  assert(registry.getFamilyCount() == 28);
+  assert(registry.getFamilyCount() == 29);
   for (const auto& family : registry.getFamilies()) {
     assert(family.ensureDetails());
     assert(!family.files.empty());

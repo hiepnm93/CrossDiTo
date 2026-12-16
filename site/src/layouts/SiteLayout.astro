@@ -99,6 +99,11 @@ const homeUrl = withBase();
             ))
           }
         </nav>
+        <div class="sidebar-title">For developers</div>
+        <nav aria-label="Developer documentation">
+          <a class="sidebar-link" href="/development/index.html">Development guides</a>
+          <a class="sidebar-link" href="/development/plugin-development.html">Plugin Development Guide</a>
+        </nav>
       </aside>
       <main class="content">
         <details class="mobile-docs-nav">
@@ -114,6 +119,11 @@ const homeUrl = withBase();
                 </a>
               ))
             }
+          </nav>
+          <nav aria-label="Mobile developer documentation">
+            <span>For developers</span>
+            <a class="mobile-docs-link" href="/development/index.html">Development guides</a>
+            <a class="mobile-docs-link" href="/development/plugin-development.html">Plugin Development Guide</a>
           </nav>
         </details>
         <slot />

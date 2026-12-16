@@ -15,6 +15,39 @@
 
 #include "HalGPIO.h"
 
+#if FREEINK_DEVICE_EEGO_A4 || FREEINK_DEVICE_PICCO
+#include <HalFrontlight.h>
+#endif
+
+#if FREEINK_DEVICE_PICCO
+#include <driver/gpio.h>
+#include <esp_attr.h>
+#include <esp_rtc_time.h>
+
+#include "BatteryEstimateRetention.h"
+
+namespace {
+RTC_NOINIT_ATTR BatteryEstimateRetention retainedBattery;
+
+// Main-loop charging polls and render-task status bars share this estimate.
+// Reuse the already-created power mutex; no extra heap allocation or task.
+class BatterySampleLock {
+ public:
+  explicit BatterySampleLock(SemaphoreHandle_t mutex) : mutex_(mutex) {
+    if (mutex_) xSemaphoreTake(mutex_, portMAX_DELAY);
+  }
+  ~BatterySampleLock() {
+    if (mutex_) xSemaphoreGive(mutex_);
+  }
+  BatterySampleLock(const BatterySampleLock&) = delete;
+  BatterySampleLock& operator=(const BatterySampleLock&) = delete;
+
+ private:
+  SemaphoreHandle_t mutex_;
+};
+}  // namespace
+#endif
+
 HalPowerManager powerManager;  // Singleton instance
 
 namespace {
@@ -54,6 +87,13 @@ bool HalPowerManager::begin() {
   if (BoardConfig::ACTIVE.batteryAdc >= 0) {
     pinMode(BoardConfig::ACTIVE.batteryAdc, INPUT);
   }
+#if FREEINK_DEVICE_PICCO
+  if (BatteryMonitor::configureCharger()) {
+    LOG_INF("PWR", "Charger configured");
+  } else {
+    LOG_ERR("PWR", "Charger configuration failed");
+  }
+#endif
   normalFreq = getCpuFrequencyMhz();
   modeMutex = xSemaphoreCreateMutex();
   if (!modeMutex) {
@@ -105,6 +145,22 @@ bool HalPowerManager::begin() {
   return true;
 }
 
+bool HalPowerManager::updateBatteryCalibration() {
+  if (BoardConfig::ACTIVE.board != BoardConfig::Board::XteinkX3 &&
+      BoardConfig::ACTIVE.board != BoardConfig::Board::XteinkX3Uc8279)
+    return false;
+
+  // The SDK performs one best-effort attempt per boot. False is terminal,
+  // including I2C failure; an interrupted/failed load is retried next boot.
+  const bool wasPending = batteryCalibrationPending;
+  batteryCalibrationPending = BatteryMonitor::loadDesignCapacity();
+  if (wasPending && !batteryCalibrationPending) {
+    _batteryPollStarted = false;  // Sample the corrected gauge on the next battery read.
+    LOG_INF("PWR", "X3 battery capacity check finished");
+  }
+  return batteryCalibrationPending;
+}
+
 void HalPowerManager::setPowerSaving(bool enabled) {
   if (normalFreq <= 0) {
     return;  // invalid state
@@ -120,9 +176,9 @@ void HalPowerManager::setPowerSaving(bool enabled) {
     enabled = false;
   }
 
-  const LockMode mode = currentLockMode;
+  const bool locked = lockCount > 0;
 
-  if (mode == None && enabled && !isLowPower) {
+  if (!locked && enabled && !isLowPower) {
     LOG_DBG("PWR", "Going to low-power mode");
 #ifdef CONFIG_PM_ENABLE
     if (automaticPmEnabled) {
@@ -144,7 +200,7 @@ void HalPowerManager::setPowerSaving(bool enabled) {
       isLowPower = true;
     }
 
-  } else if ((!enabled || mode != None) && isLowPower) {
+  } else if ((!enabled || locked) && isLowPower) {
     LOG_DBG("PWR", "Restoring normal CPU frequency");
 #ifdef CONFIG_PM_ENABLE
     if (automaticPmEnabled) {
@@ -238,6 +294,17 @@ void HalPowerManager::endDisplayBusyWait() {
 }
 
 void HalPowerManager::startDeepSleep(HalGPIO& gpio) const {
+#if FREEINK_DEVICE_EEGO_A4 || FREEINK_DEVICE_PICCO
+  // The light and touch share I2C. Turn the light off before touch releases it.
+  Frontlight.setOn(false);
+  if (!gpio.prepareForDeepSleep()) LOG_ERR("PWR", "Touch sleep preparation failed");
+#endif
+  // Once started, let the SDK exit configuration mode and seal the gauge.
+  // Sleep runs on the main task after rendering has stopped. The SDK bounds
+  // every wait; ordinary sleep has no delay once the startup check is done.
+  while (batteryCalibrationPending && BatteryMonitor::loadDesignCapacity()) {
+    delay(20);
+  }
   disableWiFiBeforeDeepSleep();
 
   // Tear down HWCDC so the host sees a clean disconnect and the peripheral
@@ -290,15 +357,109 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio) const {
   esp_deep_sleep_start();
 }
 
-uint16_t HalPowerManager::getBatteryPercentage() const {
-  static const BatteryMonitor battery;
-  if (BoardConfig::ACTIVE.batteryGauge.gaugeAddr != 0) {
-    const unsigned long now = millis();
-    if (_batteryLastPollMs != 0 && (now - _batteryLastPollMs) < BATTERY_POLL_MS) {
-      return _batteryCachedPercent;
+#if FREEINK_DEVICE_PICCO
+bool HalPowerManager::holdWhileUsbPowered(HalGPIO& gpio, void (*onStatus)(void*, bool, uint16_t), void* context,
+                                          void (*afterPoll)(void*, const ChargerStatus&)) const {
+  if (!gpio.isUsbConnected()) return false;
+  disableWiFiBeforeDeepSleep();
+  const auto powerPin = static_cast<gpio_num_t>(BoardConfig::ACTIVE.input.power);
+  // Input capture has stopped, but its GPIO handler remains installed. Wake
+  // setup changes this pin from edge to level triggering; mask the normal CPU
+  // interrupt first so a held wake press cannot trap us in an interrupt storm.
+  // GPIO/RTC wake detection is independent of this runtime interrupt mask.
+  const bool canLightSleep = gpio_intr_disable(powerPin) == ESP_OK;
+  if (!canLightSleep) LOG_ERR("PWR", "Could not mask Power interrupt; using USB sleep polling");
+  // Ignore the press that requested sleep. Picco Power is active-low.
+  while (digitalRead(powerPin) == LOW) delay(10);
+  LOG_INF("PWR", "USB power present, holding sleep screen");
+  unsigned long lastStatusMs = 0;
+  bool firstPoll = true;
+  int lastPercent = -1;
+  bool lastCharging = false;
+  const BatteryMonitor battery;
+  while (gpio.isUsbConnected()) {
+    const auto now = millis();
+    if ((onStatus || afterPoll) && (firstPoll || now - lastStatusMs >= BATTERY_POLL_MS)) {
+      firstPoll = false;
+      lastStatusMs = now;
+      const uint16_t percent = onStatus ? getBatteryPercentage() : 0;
+      const auto status = battery.readStatus();
+      // USB presence is not active charging; omit the bolt on unknown status.
+      const bool charging = status.chargingKnown && status.charging;
+      if (onStatus && (percent != lastPercent || charging != lastCharging)) {
+        lastPercent = percent;
+        lastCharging = charging;
+        onStatus(context, charging, percent);
+      }
+      if (afterPoll) afterPoll(context, status);
     }
+    if (canLightSleep) {
+      esp_sleep_enable_timer_wakeup(30ULL * 1000 * 1000);
+      gpio_wakeup_enable(powerPin, GPIO_INTR_LOW_LEVEL);
+      esp_sleep_enable_gpio_wakeup();
+      esp_light_sleep_start();
+      gpio_wakeup_disable(powerPin);
+      // Do not leave the level interrupt armed when input is initialized on wake.
+      gpio_set_intr_type(powerPin, GPIO_INTR_DISABLE);
+      esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+    } else {
+      delay(50);
+    }
+    if (digitalRead(powerPin) == LOW) return true;
+  }
+  return false;
+}
+#endif
 
-    _batteryLastPollMs = now;
+#if FREEINK_DEVICE_PICCO
+void HalPowerManager::restoreBatteryAfterSleep(bool usbSleepWake) {
+  const uint64_t nowMs = esp_rtc_get_time_us() / 1000;
+  const bool sleepWake = esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_UNDEFINED;
+  _batteryResumed = (sleepWake || usbSleepWake) && retainedBattery.restore(_batteryEstimate, nowMs);
+  if (_batteryResumed) {
+    _batterySampleRtcMs = retainedBattery.sampledAtMs;
+  } else {
+    retainedBattery.marker = 0;
+  }
+}
+
+uint16_t HalPowerManager::getPiccoBatteryPercentage() const {
+  const BatterySampleLock lock(modeMutex);
+  const unsigned long now = millis();
+  if (_batteryPollStarted && now - _batteryLastPollMs < BATTERY_POLL_MS) return _batteryEstimate.percentage();
+  _batteryLastPollMs = now;
+  _batteryPollStarted = true;
+
+  static const BatteryMonitor battery;
+  const BatteryMonitor::Status sample = battery.readStatus();
+  if (!sample.percentageKnown || !sample.millivoltsKnown) {
+    LOG_ERR("PWR", "Battery voltage unavailable; keeping previous estimate");
+    return _batteryEstimate.percentage();
+  }
+  const uint64_t nowRtcMs = esp_rtc_get_time_us() / 1000;
+  const uint64_t elapsedMs = nowRtcMs >= _batterySampleRtcMs ? nowRtcMs - _batterySampleRtcMs : 0;
+  _batteryEstimate.update(sample, static_cast<uint32_t>(std::min<uint64_t>(elapsedMs, UINT32_MAX)));
+  _batterySampleRtcMs = nowRtcMs;
+  // RTC RAM only: no SD/NVS writes and no additional sleep-time power domains.
+  retainedBattery.save(_batteryEstimate, nowRtcMs);
+  return _batteryEstimate.percentage();
+}
+#endif
+
+uint16_t HalPowerManager::getBatteryPercentage() const {
+#if FREEINK_DEVICE_PICCO
+  return getPiccoBatteryPercentage();
+#endif
+  static const BatteryMonitor battery;
+  const bool hasGauge = BoardConfig::ACTIVE.batteryGauge.gaugeAddr != 0;
+  const unsigned long now = millis();
+  if (_batteryPollStarted && (now - _batteryLastPollMs) < BATTERY_POLL_MS) {
+    return hasGauge ? _batteryCachedPercent : _batteryCachedPercent / 10;
+  }
+
+  _batteryLastPollMs = now;
+  if (hasGauge) {
+    _batteryPollStarted = true;
     uint16_t percent = 0;
     if (!battery.readPercentageChecked(percent)) {
       return _batteryCachedPercent;
@@ -307,22 +468,27 @@ uint16_t HalPowerManager::getBatteryPercentage() const {
     return _batteryCachedPercent;
   }
 
-  // smooth the battery %.
-  if (_batteryCachedPercent == 0) {
-    _batteryCachedPercent = 10 * battery.readPercentage();
+  // Smooth once per poll, independent of how many times the UI measures or draws it.
+  const uint16_t percent = battery.readPercentage();
+  if (!_batteryPollStarted) {
+    _batteryCachedPercent = 10 * percent;
   } else {
-    _batteryCachedPercent = (_batteryCachedPercent * 9 + battery.readPercentage() * 10) / 10;
+    _batteryCachedPercent = (_batteryCachedPercent * 9 + percent * 10) / 10;
   }
+  _batteryPollStarted = true;
   return _batteryCachedPercent / 10;
 }
 
 #if CROSSINK_BATTERY_DIAG_LOG
-bool HalPowerManager::getBatteryDiagnostics(BatteryDiagnostics& out) const {
+bool HalPowerManager::getBatteryDiagnostics(BatteryDiagnostics& out, const ChargerStatus* observed) const {
+#if FREEINK_DEVICE_PICCO
+  const BatterySampleLock lock(modeMutex);
+#endif
   // Function-local like getBatteryPercentage()'s: BoardConfig::ACTIVE is only
   // resolved once HalGPIO::begin() has run the X3/X4 probe, so a file-scope
   // instance could be constructed against an unresolved profile.
   static const BatteryMonitor battery;
-  const BatteryMonitor::Status status = battery.readStatus();
+  const auto status = observed ? *observed : battery.readStatus();
   if (!status.supported) {
     LOG_ERR("PWR", "Battery diagnostics unsupported on this board");
     return false;
@@ -333,6 +499,26 @@ bool HalPowerManager::getBatteryDiagnostics(BatteryDiagnostics& out) const {
   out.socKnown = status.percentageKnown;
   out.millivoltsKnown = status.millivoltsKnown;
   out.chargingKnown = status.chargingKnown;
+  out.externalPower = status.externalPower;
+  out.externalPowerKnown = status.externalPowerKnown;
+  out.chargeComplete = status.chargeComplete;
+  out.chargeCompleteKnown = status.chargeCompleteKnown;
+  out.chargerStatus = status.chargerStatus;
+#if FREEINK_DEVICE_PICCO
+  out.displayedKnown = _batteryEstimate.known();
+  out.displayedPercent = _batteryEstimate.percentage();
+  out.estimateState = static_cast<int16_t>(_batteryEstimate.state().power);
+  out.settlingMs = _batteryEstimate.state().settlingMs;
+  const uint64_t nowMs = esp_rtc_get_time_us() / 1000;
+  out.sampleAgeMs = static_cast<uint32_t>(
+      std::min<uint64_t>(nowMs >= _batterySampleRtcMs ? nowMs - _batterySampleRtcMs : 0, UINT32_MAX));
+  out.resumed = _batteryResumed;
+#else
+  out.displayedKnown = _batteryPollStarted;
+  out.displayedPercent =
+      BoardConfig::ACTIVE.batteryGauge.gaugeAddr != 0 ? _batteryCachedPercent : _batteryCachedPercent / 10;
+  out.sampleAgeMs = millis() - _batteryLastPollMs;
+#endif
   return true;
 }
 #endif
@@ -343,29 +529,20 @@ HalPowerManager::Lock::Lock() {
     return;
   }
   xSemaphoreTake(powerManager.modeMutex, portMAX_DELAY);
-  // Current limitation: only one lock at a time
-  if (powerManager.currentLockMode != None) {
-    LOG_ERR("PWR", "Lock already held, ignore");
-    valid = false;
-  } else {
-    powerManager.currentLockMode = NormalSpeed;
-    valid = true;
-  }
+  ++powerManager.lockCount;
   xSemaphoreGive(powerManager.modeMutex);
-  if (valid) {
 #ifdef CONFIG_PM_ENABLE
-    if (powerManager.automaticPmEnabled && powerManager.noLightSleepLock) {
-      const esp_err_t err = esp_pm_lock_acquire(powerManager.noLightSleepLock);
-      if (err == ESP_OK) {
-        noLightSleepHeld = true;
-      } else {
-        LOG_ERR("PWR", "Failed to acquire I/O sleep lock: %d", static_cast<int>(err));
-      }
+  if (powerManager.automaticPmEnabled && powerManager.noLightSleepLock) {
+    const esp_err_t err = esp_pm_lock_acquire(powerManager.noLightSleepLock);
+    if (err == ESP_OK) {
+      noLightSleepHeld = true;
+    } else {
+      LOG_ERR("PWR", "Failed to acquire I/O sleep lock: %d", static_cast<int>(err));
     }
-#endif
-    // Immediately restore normal CPU frequency if currently in low-power mode
-    powerManager.setPowerSaving(false);
   }
+#endif
+  // Immediately restore normal CPU frequency if currently in low-power mode.
+  powerManager.setPowerSaving(false);
 }
 
 HalPowerManager::Lock::~Lock() {
@@ -380,8 +557,6 @@ HalPowerManager::Lock::~Lock() {
   }
 #endif
   xSemaphoreTake(powerManager.modeMutex, portMAX_DELAY);
-  if (valid) {
-    powerManager.currentLockMode = None;
-  }
+  --powerManager.lockCount;
   xSemaphoreGive(powerManager.modeMutex);
 }

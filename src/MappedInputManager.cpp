@@ -9,8 +9,11 @@
 #include <utility>
 
 #include "CrossPointSettings.h"
+#include "DeviceCapabilities.h"
 #include "GlobalActions.h"
 #if CROSSINK_APP_CAP_TOUCH
+#include <CrossInkHalFrontlight.h>
+
 #include "components/TouchRegistry.h"
 #endif
 #include "components/UITheme.h"
@@ -38,13 +41,9 @@ struct SideLayoutMap {
   ButtonIndex pageForwardSecondary;
 };
 
-// Order matches CrossPointSettings::SIDE_BUTTON_LAYOUT.
-constexpr SideLayoutMap kSideLayouts[] = {
-    {HalGPIO::BTN_UP, kNoButton, HalGPIO::BTN_DOWN, kNoButton},
-    {HalGPIO::BTN_DOWN, kNoButton, HalGPIO::BTN_UP, kNoButton},
-    {kNoButton, kNoButton, kNoButton, kNoButton},
-    {kNoButton, kNoButton, HalGPIO::BTN_UP, HalGPIO::BTN_DOWN},
-};
+bool shouldSwapMenuFrontButtons(const GfxRenderer::Orientation orientation) {
+  return orientation == GfxRenderer::LandscapeCounterClockwise || orientation == GfxRenderer::PortraitInverted;
+}
 
 bool shouldSwapReaderSideButtons(const bool readerMode) {
   return readerMode && SETTINGS.sideButtonOrientationAware && SETTINGS.orientation != CrossPointSettings::PORTRAIT;
@@ -101,18 +100,6 @@ ButtonIndex mapFrontButtonForReaderOrientation(const ButtonIndex button, const B
   return button;
 }
 
-SideLayoutMap mapSideLayoutForReaderOrientation(SideLayoutMap side, const bool readerMode) {
-  if (shouldSwapReaderSideButtons(readerMode)) {
-    const bool hasPageBack = side.pageBackPrimary != kNoButton || side.pageBackSecondary != kNoButton;
-    const bool hasPageForward = side.pageForwardPrimary != kNoButton || side.pageForwardSecondary != kNoButton;
-    if (hasPageBack && hasPageForward) {
-      std::swap(side.pageBackPrimary, side.pageForwardPrimary);
-      std::swap(side.pageBackSecondary, side.pageForwardSecondary);
-    }
-  }
-  return side;
-}
-
 ButtonIndex mapSideButtonForReaderOrientation(const ButtonIndex button, const bool readerMode) {
   if (!shouldSwapReaderSideButtons(readerMode)) {
     return button;
@@ -126,20 +113,42 @@ ButtonIndex mapSideButtonForReaderOrientation(const ButtonIndex button, const bo
   return button;
 }
 
-bool readMappedSideButtons(const HalGPIO& gpio, bool (HalGPIO::*fn)(uint8_t) const, const ButtonIndex primary,
-                           const ButtonIndex secondary) {
-  return (primary != kNoButton && (gpio.*fn)(primary)) || (secondary != kNoButton && (gpio.*fn)(secondary));
-}
-
 #ifdef SIMULATOR
 size_t buttonIndex(MappedInputManager::Button button) { return static_cast<size_t>(button); }
 #endif
 
 }  // namespace
 
+void MappedInputManager::setMenuMode(const bool enabled) {
+  navigationContext.store(static_cast<uint8_t>(renderer.getOrientation()) | (enabled ? MENU_MODE : 0),
+                          std::memory_order_relaxed);
+}
+
 void MappedInputManager::update() const {
   gpio.update();
   expireReleaseSuppressions();
+  for (const auto button : {HalGPIO::BTN_BACK, HalGPIO::BTN_CONFIRM, HalGPIO::BTN_LEFT, HalGPIO::BTN_RIGHT}) {
+    if (!gpio.isPressed(button) && !gpio.wasReleased(button)) suppressedFrontReleases &= ~(1u << button);
+  }
+  if (!gpio.isPressed(HalGPIO::BTN_UP) && !gpio.wasReleased(HalGPIO::BTN_UP)) suppressPhysicalUpRelease = false;
+  if (!gpio.isPressed(HalGPIO::BTN_DOWN) && !gpio.wasReleased(HalGPIO::BTN_DOWN)) suppressPhysicalDownRelease = false;
+}
+
+void MappedInputManager::suppressNextFrontRelease(const Button button) {
+  const auto physical = mappedFrontButtonFor(button);
+  if (physical != kNoButton) suppressedFrontReleases |= 1u << physical;
+#ifdef SIMULATOR
+  if (simulatorHeld[buttonIndex(button)] || simulatorReleased[buttonIndex(button)])
+    suppressedSimulatedFrontReleases |= 1u << static_cast<uint8_t>(button);
+#endif
+}
+
+void MappedInputManager::suppressNextSideRelease(const Button button) {
+  const ButtonIndex physical = mappedSideButtonFor(button);
+  if (physical == HalGPIO::BTN_UP)
+    suppressPhysicalUpRelease = true;
+  else
+    suppressPhysicalDownRelease = true;
 }
 
 bool MappedInputManager::wasPhysicallyReleased(const Button button) const {
@@ -162,9 +171,62 @@ void MappedInputManager::expireReleaseSuppressions() const {
   releaseSuppression.expireAfterReleaseFrame(state);
 }
 
+MappedInputManager::Button MappedInputManager::menuButton(const Button direction) const {
+  const auto orientation = static_cast<GfxRenderer::Orientation>(menuOrientation());
+  const bool landscape =
+      orientation == GfxRenderer::LandscapeClockwise || orientation == GfxRenderer::LandscapeCounterClockwise;
+  // Keep the front pair's Up/Down role on opposite-edge devices when rotated.
+  if (!deviceUsesHorizontalSideButtonsForMenus(gpio) && !landscape) return direction;
+  switch (direction) {
+    case Button::Left:
+      return Button::Up;
+    case Button::Right:
+      return Button::Down;
+    case Button::Up:
+      return Button::Left;
+    case Button::Down:
+      return Button::Right;
+    default:
+      return direction;
+  }
+}
+
+MappedInputManager::Button MappedInputManager::sliderIncreaseButton() const {
+  const auto orientation = static_cast<GfxRenderer::Orientation>(menuOrientation());
+  const bool landscape =
+      orientation == GfxRenderer::LandscapeClockwise || orientation == GfxRenderer::LandscapeCounterClockwise;
+  const bool horizontal = deviceUsesHorizontalSideButtonsForMenus(gpio) != landscape;
+  return horizontal ? Button::Down : Button::Up;
+}
+
+uint8_t MappedInputManager::mappedSideButtonFor(const Button button) const {
+  const ButtonIndex physical = button == Button::Up ? HalGPIO::BTN_UP : HalGPIO::BTN_DOWN;
+  const uint8_t context = navigationContext.load(std::memory_order_relaxed);
+  if (!(context & MENU_MODE)) return mapSideButtonForReaderOrientation(physical, readerMode);
+  const auto orientation = static_cast<GfxRenderer::Orientation>(context & (MENU_MODE - 1));
+  const bool swap =
+      orientation == GfxRenderer::PortraitInverted ||
+      orientation == (deviceUsesHorizontalSideButtonsForMenus(gpio) ? GfxRenderer::LandscapeCounterClockwise
+                                                                    : GfxRenderer::LandscapeClockwise);
+  return swap ? (button == Button::Up ? HalGPIO::BTN_DOWN : HalGPIO::BTN_UP) : physical;
+}
+
 bool MappedInputManager::mapButton(const Button button, bool (HalGPIO::*fn)(uint8_t) const) const {
-  const auto sideLayout = static_cast<CrossPointSettings::SIDE_BUTTON_LAYOUT>(SETTINGS.sideButtonLayout);
-  const auto side = mapSideLayoutForReaderOrientation(kSideLayouts[sideLayout], readerMode);
+  const ButtonIndex up = mapSideButtonForReaderOrientation(HalGPIO::BTN_UP, readerMode);
+  const ButtonIndex down = mapSideButtonForReaderOrientation(HalGPIO::BTN_DOWN, readerMode);
+  const SideLayoutMap side = {
+      SETTINGS.sideButtonUpShort == CrossPointSettings::PREVIOUS_PAGE ? up : kNoButton,
+      SETTINGS.sideButtonDownShort == CrossPointSettings::PREVIOUS_PAGE ? down : kNoButton,
+      SETTINGS.sideButtonUpShort == CrossPointSettings::PAGE_TURN ? up : kNoButton,
+      SETTINGS.sideButtonDownShort == CrossPointSettings::PAGE_TURN ? down : kNoButton,
+  };
+  const auto sideEvent = [&](const ButtonIndex physical) {
+    if (physical == kNoButton) return false;
+    if (fn == &HalGPIO::wasReleased && ((physical == HalGPIO::BTN_UP && suppressPhysicalUpRelease) ||
+                                        (physical == HalGPIO::BTN_DOWN && suppressPhysicalDownRelease)))
+      return false;
+    return (gpio.*fn)(physical);
+  };
 
   const ButtonIndex frontButton = mappedFrontButtonFor(button);
 
@@ -173,22 +235,21 @@ bool MappedInputManager::mapButton(const Button button, bool (HalGPIO::*fn)(uint
     case Button::Confirm:
     case Button::Left:
     case Button::Right:
-      return frontButton != kNoButton && (gpio.*fn)(frontButton);
+      return frontButton != kNoButton && !(suppressedFrontReleases & (1u << frontButton)) && (gpio.*fn)(frontButton);
     case Button::Up:
-      // Reader menus should follow the same top/bottom side-button orientation as reader page turns.
-      return (gpio.*fn)(mapSideButtonForReaderOrientation(HalGPIO::BTN_UP, readerMode));
+      // Menu directions follow physical placement; page turns retain the reader preference.
+      return sideEvent(mappedSideButtonFor(Button::Up));
     case Button::Down:
-      // Reader menus should follow the same top/bottom side-button orientation as reader page turns.
-      return (gpio.*fn)(mapSideButtonForReaderOrientation(HalGPIO::BTN_DOWN, readerMode));
+      return sideEvent(mappedSideButtonFor(Button::Down));
     case Button::Power:
       // Power button bypasses remapping.
       return (gpio.*fn)(HalGPIO::BTN_POWER);
     case Button::PageBack:
       // Reader page navigation uses side buttons and can be swapped via settings.
-      return readMappedSideButtons(gpio, fn, side.pageBackPrimary, side.pageBackSecondary);
+      return sideEvent(side.pageBackPrimary) || sideEvent(side.pageBackSecondary);
     case Button::PageForward:
       // Reader page navigation uses side buttons and can be swapped via settings.
-      return readMappedSideButtons(gpio, fn, side.pageForwardPrimary, side.pageForwardSecondary);
+      return sideEvent(side.pageForwardPrimary) || sideEvent(side.pageForwardSecondary);
   }
 
   return false;
@@ -200,6 +261,24 @@ uint8_t MappedInputManager::mappedFrontButtonFor(const Button button) const {
   const ButtonIndex btnConfirm = useReaderMapping ? SETTINGS.readerFrontButtonConfirm : SETTINGS.frontButtonConfirm;
   const ButtonIndex btnLeft = useReaderMapping ? SETTINGS.readerFrontButtonLeft : SETTINGS.frontButtonLeft;
   const ButtonIndex btnRight = useReaderMapping ? SETTINGS.readerFrontButtonRight : SETTINGS.frontButtonRight;
+  // In CCW landscape the right end of the front row is the upper end.
+  // In inverted portrait it is the left end. Keep Back/Confirm in their configured slots.
+  const uint8_t context = navigationContext.load(std::memory_order_relaxed);
+  if (context & MENU_MODE) {
+    const bool swap = shouldSwapMenuFrontButtons(static_cast<GfxRenderer::Orientation>(context & (MENU_MODE - 1)));
+    switch (button) {
+      case Button::Back:
+        return btnBack;
+      case Button::Confirm:
+        return btnConfirm;
+      case Button::Left:
+        return swap ? btnRight : btnLeft;
+      case Button::Right:
+        return swap ? btnLeft : btnRight;
+      default:
+        return kNoButton;
+    }
+  }
   const ButtonIndex mappedBack = mapFrontButtonForReaderOrientation(btnBack, btnLeft, btnRight, readerMode);
   const ButtonIndex mappedConfirm = mapFrontButtonForReaderOrientation(btnConfirm, btnLeft, btnRight, readerMode);
   const ButtonIndex mappedLeft = mapFrontButtonForReaderOrientation(btnLeft, btnLeft, btnRight, readerMode);
@@ -222,6 +301,10 @@ uint8_t MappedInputManager::mappedFrontButtonFor(const Button button) const {
 bool MappedInputManager::shouldUsePowerAsConfirmFallback() const { return !readerMode || powerAsConfirmInReaderMode; }
 
 bool MappedInputManager::isFrontNavButtonSwapActive() const {
+  const uint8_t context = navigationContext.load(std::memory_order_relaxed);
+  if (context & MENU_MODE) {
+    return shouldSwapMenuFrontButtons(static_cast<GfxRenderer::Orientation>(context & (MENU_MODE - 1)));
+  }
   return readerMode && shouldSwapReaderFrontNavButtons(static_cast<CrossPointSettings::FRONT_BUTTON_ORIENTATION_AWARE>(
                            SETTINGS.frontButtonOrientationAware));
 }
@@ -233,6 +316,11 @@ bool MappedInputManager::shouldMirrorPowerAsConfirmHold() const {
 
 #if CROSSINK_APP_CAP_TOUCH
 bool MappedInputManager::touchInputEnabled() const {
+  // Picco locks touch across the app, but explicitly opened reader controls
+  // must remain usable so the Up + Down recovery menu can re-enable touch.
+  if (deviceUsesGlobalTouchscreenLock())
+    return gpio.hasTouch() && (!SETTINGS.disableReaderTouchscreen || (readerMode && readerTouchscreenOverride) ||
+                               touchscreenRecoveryOverride);
   return gpio.hasTouch() && (!readerMode || !SETTINGS.disableReaderTouchscreen || readerTouchscreenOverride);
 }
 
@@ -309,6 +397,11 @@ bool MappedInputManager::wasScreenTapped(int& x, int& y) const {
       simulatorTouch.longPressFired = false;
       return false;
     }
+    // Like the SDK InputManager, a release that moved as far as a swipe (60 px) is not also a tap.
+    constexpr int kTapReleaseSlopPx = 59;
+    if (std::abs(simulatorTouch.currentX - simulatorTouch.startX) > kTapReleaseSlopPx ||
+        std::abs(simulatorTouch.currentY - simulatorTouch.startY) > kTapReleaseSlopPx)
+      return false;
     x = simulatorTouch.startX;
     y = simulatorTouch.startY;
     rememberTouchHeldTime();
@@ -351,14 +444,6 @@ bool MappedInputManager::wasScreenLongPress(int& x, int& y) const {
   gpio.suppressTouchContact();
   renderer.tapToLogical(nx, ny, x, y);
   return true;
-}
-
-bool MappedInputManager::isInVerticalEdgeGestureZone(const int y) const {
-  const int screenHeight = renderer.getScreenHeight();
-  if (screenHeight <= 0) return false;
-  const int topEdgeBottom = static_cast<int>(screenHeight * TOP_EDGE_MENU_GESTURE_FRAC_Y);
-  const int bottomEdgeTop = screenHeight - static_cast<int>(screenHeight * bottomEdgeHomeGestureFraction(readerMode));
-  return y <= topEdgeBottom || y >= bottomEdgeTop;
 }
 
 bool MappedInputManager::wasScreenTouchDown(int& x, int& y) const {
@@ -597,6 +682,86 @@ bool MappedInputManager::wasSwipeWithPoints(SwipeDir& direction, int& startX, in
   return true;
 }
 
+bool MappedInputManager::getEdgeSlideProgress(EdgeSlideProgress& progress) {
+  progress = {};
+  if (!touchInputEnabled()) {
+    progress.finished = edgeSlideSide != EdgeSlide::None;
+    edgeSlideSide = EdgeSlide::None;
+    return progress.finished;
+  }
+
+  const int width = renderer.getScreenWidth();
+  const int height = renderer.getScreenHeight();
+  if (width < 2 || height < 2) {
+    progress.finished = edgeSlideSide != EdgeSlide::None;
+    edgeSlideSide = EdgeSlide::None;
+    return progress.finished;
+  }
+  const int band = ::EdgeSlide::bandWidth(width);
+  int x = 0;
+  int y = 0;
+  if (wasScreenTouchDown(x, y)) {
+    edgeSlideSide = x < band ? EdgeSlide::LeftUp : (x >= width - band ? EdgeSlide::RightUp : EdgeSlide::None);
+    edgeSlideStartX = x;
+    edgeSlideStartY = y;
+    edgeSlideLastX = x;
+    edgeSlideLastY = y;
+    edgeSlideQualified = false;
+  }
+
+  if (edgeSlideSide == EdgeSlide::None) return false;
+  if (gpio.supportsMultiTouch() && gpio.getTouchSnapshot().reportedCount > 1) {
+    edgeSlideSide = EdgeSlide::None;
+    progress.finished = true;
+    return true;
+  }
+  if (isScreenTouchHeld(x, y)) {
+    if ((edgeSlideSide == EdgeSlide::LeftUp && x >= band) ||
+        (edgeSlideSide == EdgeSlide::RightUp && x < width - band)) {
+      edgeSlideSide = EdgeSlide::None;
+      progress.finished = true;
+      progress.leftEdgeBand = true;
+      return true;
+    } else {
+      edgeSlideLastX = x;
+      edgeSlideLastY = y;
+      progress.direction = ::EdgeSlide::directionFor(edgeSlideStartX, edgeSlideStartY, x, y, width, height);
+      edgeSlideQualified = progress.direction != EdgeSlide::None;
+      if (edgeSlideQualified) progress.distance = std::abs(y - edgeSlideStartY);
+    }
+    return true;
+  }
+  if (!wasScreenTouchReleased()) {
+    edgeSlideSide = EdgeSlide::None;
+    progress.finished = true;
+    return true;
+  }
+  progress.finished = true;
+  int startX = 0;
+  int startY = 0;
+  if (!decodeSwipe(startX, startY, x, y)) {
+    if (!edgeSlideQualified) {
+      edgeSlideSide = EdgeSlide::None;
+      return true;
+    }
+    // The SDK reserves wasSwipe() for quick flicks. Use the last held point
+    // for a slow drag that already passed the edge-slide threshold.
+    x = edgeSlideLastX;
+    y = edgeSlideLastY;
+  }
+
+  const EdgeSlide side = edgeSlideSide;
+  if ((side == EdgeSlide::LeftUp && x >= band) || (side == EdgeSlide::RightUp && x < width - band)) {
+    edgeSlideSide = EdgeSlide::None;
+    progress.leftEdgeBand = true;
+    return true;
+  }
+  progress.direction = ::EdgeSlide::directionFor(edgeSlideStartX, edgeSlideStartY, x, y, width, height);
+  if (progress.direction != EdgeSlide::None) progress.distance = std::abs(y - edgeSlideStartY);
+  edgeSlideSide = EdgeSlide::None;
+  return true;
+}
+
 MappedInputManager::SwipeDir MappedInputManager::wasSwipe() const {
   SwipeDir direction = SwipeDir::None;
   int sx = 0;
@@ -630,17 +795,7 @@ bool MappedInputManager::wasBackGesture() const {
 
 bool MappedInputManager::wasLeftEdgeGesture() const { return wasBackGesture(); }
 
-bool MappedInputManager::hasHomeKeyHardware() const {
-#ifdef SIMULATOR
-#ifdef SIMULATOR_DEVICE_X4_PRO
-  return true;
-#else
-  return false;
-#endif
-#else
-  return gpio.hasHomeKey();
-#endif
-}
+bool MappedInputManager::hasHomeKeyHardware() const { return gpio.hasHomeKey(); }
 
 bool MappedInputManager::wasTopEdgeDownSwipe() const {
   // Downward swipe starting at the top edge (mirror of the bottom-edge swipe).
@@ -671,45 +826,24 @@ bool MappedInputManager::wasBottomEdgeUpSwipe() const {
   return false;
 }
 
-// Home-key boards (X4 Pro) rearrange the edge gestures: the capacitive key
-// takes over "exit to home", the bottom edge (freed by the key) becomes the
-// menu gesture, and the top edge opens the frontlight quick panel.
+// Outside books, a Home key or frontlight reserves the top edge for the
+// quick panel. Touch-only devices keep their existing top-edge menu gesture.
+bool MappedInputManager::usesFrontlightSwipeLayout() const { return hasHomeKeyHardware() || Frontlight.present(); }
+
 bool MappedInputManager::wasMenuGesture() const {
-  return hasHomeKeyHardware() ? wasBottomEdgeUpSwipe() : wasTopEdgeDownSwipe();
+  return usesFrontlightSwipeLayout() ? wasBottomEdgeUpSwipe() : wasTopEdgeDownSwipe();
 }
 
-bool MappedInputManager::wasReaderMenuGesture() const {
-  const SwipeDir direction = wasSwipe();
-#if defined(FREEINK_DEVICE_STICKY) && FREEINK_DEVICE_STICKY
-  return direction == SwipeDir::Up;
-#else
-  return hasHomeKeyHardware() ? direction == SwipeDir::Up : direction == SwipeDir::Down;
-#endif
-}
+// All touch readers share the same drawer gestures, independent of hardware.
+bool MappedInputManager::wasReaderMenuGesture() const { return wasSwipe() == SwipeDir::Up; }
 
 bool MappedInputManager::wasReaderHomeGesture() const {
-  // X4 Pro's capacitive Home key remains the reader's Home action. Only the
-  // touch gesture changes in reader mode: other touch boards use an upward
-  // swipe across the page.
-#if defined(FREEINK_DEVICE_STICKY) && FREEINK_DEVICE_STICKY
-  // Sticky uses swipe up for the bottom reader drawer and swipe down for the
-  // reader-details panel. Home remains available from that panel's header.
-  return false;
-#else
-  if (hasHomeKeyHardware()) {
-    return wasHomeGesture();
-  }
-  return wasSwipe() == SwipeDir::Up;
-#endif
+  // Vertical swipes belong to the drawers; Home stays available from the top
+  // drawer's header and from a physical Home key when the device has one.
+  return hasHomeKeyHardware() && wasHomeGesture();
 }
 
-bool MappedInputManager::wasReaderLightPanelGesture() const {
-#if defined(FREEINK_DEVICE_STICKY) && FREEINK_DEVICE_STICKY
-  return wasSwipe() == SwipeDir::Down;
-#else
-  return hasHomeKeyHardware() && wasSwipe() == SwipeDir::Down;
-#endif
-}
+bool MappedInputManager::wasReaderLightPanelGesture() const { return wasSwipe() == SwipeDir::Down; }
 
 bool MappedInputManager::wasHomeGesture() const {
   if (!hasHomeKeyHardware()) return wasBottomEdgeUpSwipe();
@@ -744,7 +878,7 @@ bool MappedInputManager::wasReaderMenuHold() const {
 #endif
 }
 
-bool MappedInputManager::wasLightPanelGesture() const { return hasHomeKeyHardware() && wasTopEdgeDownSwipe(); }
+bool MappedInputManager::wasLightPanelGesture() const { return usesFrontlightSwipeLayout() && wasTopEdgeDownSwipe(); }
 #endif
 
 bool MappedInputManager::wasPressed(const Button button) const {
@@ -761,6 +895,8 @@ bool MappedInputManager::wasPressed(const Button button) const {
     if (wasFrontButtonHintTouchedDown(mappedFrontButtonFor(button))) {
       return true;
     }
+
+    if (releaseSuppression.isPowerReleaseSuppressed()) return false;
 
     if (powerAsConfirmInReaderMode && gpio.wasPressed(HalGPIO::BTN_POWER)) {
       // The active reader popup owns this Power press. Keep its configured
@@ -790,6 +926,7 @@ bool MappedInputManager::wasReleased(const Button button) const {
   }
 #ifdef SIMULATOR
   const bool simulatedRelease = simulatorReleased[buttonIndex(button)];
+  if (suppressedSimulatedFrontReleases & (1u << static_cast<uint8_t>(button))) return false;
 #else
   constexpr bool simulatedRelease = false;
 #endif
@@ -863,12 +1000,28 @@ bool MappedInputManager::wasReleased(const Button button) const {
     return true;
   }
 
+#ifdef SIMULATOR
+  if (simulatedRelease && (button == Button::Up || button == Button::Down)) {
+    const ButtonIndex physical = mappedSideButtonFor(button);
+    if ((physical == HalGPIO::BTN_UP && suppressPhysicalUpRelease) ||
+        (physical == HalGPIO::BTN_DOWN && suppressPhysicalDownRelease))
+      return false;
+  }
+#endif
+
   const uint8_t frontButton = mappedFrontButtonFor(button);
   return simulatedRelease || mapButton(button, &HalGPIO::wasReleased) ||
          (frontButton != kNoButton && wasFrontButtonHintTapped(frontButton));
 }
 
 bool MappedInputManager::isPressed(const Button button) const {
+#ifdef SIMULATOR
+  if (suppressedSimulatedFrontReleases & (1u << static_cast<uint8_t>(button))) return false;
+#endif
+  if (button == Button::Power && releaseSuppression.isPowerReleaseSuppressed()) {
+    return false;
+  }
+
 #ifdef SIMULATOR
   if (simulatorHeld[buttonIndex(button)]) {
     return true;
@@ -880,17 +1033,14 @@ bool MappedInputManager::isPressed(const Button button) const {
       return true;
     }
 
-    if (!shouldMirrorPowerAsConfirmHold() || !gpio.isPressed(HalGPIO::BTN_POWER)) {
+    if (releaseSuppression.isPowerReleaseSuppressed() || !shouldMirrorPowerAsConfirmHold() ||
+        !gpio.isPressed(HalGPIO::BTN_POWER)) {
       return false;
     }
 
     return !isPowerButtonActionAvailableOutsideReader(
                static_cast<CrossPointSettings::SHORT_PWRBTN>(SETTINGS.shortPwrBtn)) ||
            gpio.getHeldTime() >= SETTINGS.getPowerButtonLongPressDuration();
-  }
-
-  if (button == Button::Power && releaseSuppression.isPowerReleaseSuppressed()) {
-    return false;
   }
 
   return mapButton(button, &HalGPIO::isPressed);
@@ -903,6 +1053,30 @@ bool MappedInputManager::isPhysicalPressed(const Button button) const {
   }
 #endif
   return mapButton(button, &HalGPIO::isPressed);
+}
+
+bool MappedInputManager::hasPendingActivity() const {
+#ifndef SIMULATOR
+  if (gpio.hasPendingButtonInput()) return true;
+#else
+  for (size_t i = 0; i < BUTTON_COUNT; ++i) {
+    if (simulatorPressed[i] || simulatorReleased[i]) return true;
+  }
+#if CROSSINK_APP_CAP_TOUCH
+  if (simulatorTouch.pressed || simulatorTouch.pressedThisFrame || simulatorTouch.releasedThisFrame) return true;
+#endif
+#endif
+  // Avoid mapped tap/release helpers: they can consume gesture suppression.
+  if (gpio.wasAnyPressed() || gpio.wasAnyReleased()) return true;
+  for (size_t i = 0; i < BUTTON_COUNT; ++i) {
+    if (isPhysicalPressed(static_cast<Button>(i)) || injectedReleases[i]) return true;
+  }
+#if CROSSINK_APP_CAP_TOUCH
+  float x = 0, y = 0;
+  return gpio.wasTouchActivity() || gpio.isTouchHeldAt(x, y);
+#else
+  return false;
+#endif
 }
 
 bool MappedInputManager::wasAnyPressed() const {
@@ -935,6 +1109,14 @@ bool MappedInputManager::wasAnyReleased() const {
   return gpio.wasAnyReleased();
 }
 
+uint32_t MappedInputManager::buttonSampleTime() const {
+#ifdef SIMULATOR
+  return millis();
+#else
+  return gpio.buttonSampleTime();
+#endif
+}
+
 unsigned long MappedInputManager::getHeldTime() const {
   unsigned long heldTime = gpio.getHeldTime();
 #if CROSSINK_APP_CAP_TOUCH
@@ -950,6 +1132,10 @@ unsigned long MappedInputManager::getHeldTime() const {
   for (size_t i = 0; i < BUTTON_COUNT; i++) {
     if (simulatorHeld[i] && simulatorPressStart[i] > 0) {
       heldTime = std::max(heldTime, now - simulatorPressStart[i]);
+    } else if (simulatorReleased[i]) {
+      // Match InputManager: the release frame still reports how long the
+      // button was held, so long-press releases are not read as short taps.
+      heldTime = std::max(heldTime, simulatorReleasedHeldTime[i]);
     }
   }
 #endif
@@ -958,10 +1144,7 @@ unsigned long MappedInputManager::getHeldTime() const {
 
 namespace {
 
-bool isRightToLeftUiLanguage() {
-  const auto language = I18N.getLanguage();
-  return language == Language::AR || language == Language::HE;
-}
+bool isRightToLeftUiLanguage() { return I18N.isRightToLeft(); }
 
 }  // namespace
 
@@ -995,15 +1178,10 @@ const char* MappedInputManager::resolveLabel(const Label label) const {
 
 MappedInputManager::Labels MappedInputManager::mapLabels(const Label back, const Label confirm, const Label previous,
                                                          const Label next) const {
-  const bool useReaderMapping = readerMode && SETTINGS.readerFrontButtonsEnabled;
-  const ButtonIndex btnBack = useReaderMapping ? SETTINGS.readerFrontButtonBack : SETTINGS.frontButtonBack;
-  const ButtonIndex btnConfirm = useReaderMapping ? SETTINGS.readerFrontButtonConfirm : SETTINGS.frontButtonConfirm;
-  const ButtonIndex btnLeft = useReaderMapping ? SETTINGS.readerFrontButtonLeft : SETTINGS.frontButtonLeft;
-  const ButtonIndex btnRight = useReaderMapping ? SETTINGS.readerFrontButtonRight : SETTINGS.frontButtonRight;
-  const ButtonIndex mappedBack = mapFrontButtonForReaderOrientation(btnBack, btnLeft, btnRight, readerMode);
-  const ButtonIndex mappedConfirm = mapFrontButtonForReaderOrientation(btnConfirm, btnLeft, btnRight, readerMode);
-  const ButtonIndex mappedLeft = mapFrontButtonForReaderOrientation(btnLeft, btnLeft, btnRight, readerMode);
-  const ButtonIndex mappedRight = mapFrontButtonForReaderOrientation(btnRight, btnLeft, btnRight, readerMode);
+  const ButtonIndex mappedBack = mappedFrontButtonFor(Button::Back);
+  const ButtonIndex mappedConfirm = mappedFrontButtonFor(Button::Confirm);
+  const ButtonIndex mappedLeft = mappedFrontButtonFor(Button::Left);
+  const ButtonIndex mappedRight = mappedFrontButtonFor(Button::Right);
 
   // Compose arrow labels into instance-owned buffers so returned pointers
   // remain valid until the next label mapping on this input manager.
@@ -1099,12 +1277,17 @@ void MappedInputManager::simulatorInjectPress(Button button) {
 
 void MappedInputManager::simulatorInjectRelease(Button button) {
   const size_t idx = buttonIndex(button);
+  simulatorReleasedHeldTime[idx] =
+      simulatorHeld[idx] && simulatorPressStart[idx] > 0 ? millis() - simulatorPressStart[idx] : 0;
   simulatorPressed[idx] = false;
   simulatorReleased[idx] = true;
   simulatorHeld[idx] = false;
 }
 
 void MappedInputManager::simulatorClearInputFrame() {
+  for (size_t i = 0; i < simulatorPressed.size(); ++i) {
+    if (!simulatorHeld[i]) suppressedSimulatedFrontReleases &= ~(1u << i);
+  }
   simulatorPressed.fill(false);
   simulatorReleased.fill(false);
 #if CROSSINK_APP_CAP_TOUCH

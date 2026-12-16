@@ -11,6 +11,8 @@
 
 #include <algorithm>
 
+#include "InputWake.h"
+
 #if FREEINK_MCU_S3
 #include <soc/usb_serial_jtag_reg.h>
 #endif
@@ -142,62 +144,23 @@ bool detectX3DisplayIsUc8279() {
 
 }  // namespace
 
-#if CROSSPOINT_EMULATED == 0 && CROSSDITO_INPUT_IDLE_WAIT
-void IRAM_ATTR HalGPIO::signalInputWake(void* context) {
-  auto* self = static_cast<HalGPIO*>(context);
-  if (!self || !self->inputWakeSemaphore) return;
-
-  BaseType_t higherPriorityTaskWoken = pdFALSE;
-  xSemaphoreGiveFromISR(self->inputWakeSemaphore, &higherPriorityTaskWoken);
-  if (higherPriorityTaskWoken == pdTRUE) {
-    portYIELD_FROM_ISR();
-  }
-}
-
-void HalGPIO::attachInputWakeInterrupts() {
-  inputWakeSemaphore = xSemaphoreCreateBinaryStatic(&inputWakeSemaphoreStorage);
-  if (!inputWakeSemaphore) {
-    LOG_ERR("GPIO", "Failed to create static input wake semaphore");
-    return;
-  }
-
+#if CROSSPOINT_EMULATED == 0 && FREEINK_DEVICE_X4PRO && SOC_PM_SUPPORT_EXT1_WAKEUP
+// X4 Pro's physical buttons and GT911 interrupt are active-low RTC GPIOs. EXT1
+// lets them wake automatic light sleep (CONFIG_PM_ENABLE) without changing the
+// edge-triggered interrupts InputWake installs on the same pins.
+void HalGPIO::armLightSleepInputWake() {
   const auto& input = BoardConfig::ACTIVE.input;
   const int8_t candidates[] = {input.back, input.confirm, input.left,  input.right,
                                input.up,   input.down,    input.power, BoardConfig::ACTIVE.touch.irq};
-  int8_t attached[sizeof(candidates) / sizeof(candidates[0])] = {};
-  size_t attachedCount = 0;
   uint64_t activeLowWakeMask = 0;
-
   for (const int8_t pin : candidates) {
-    if (pin < 0) continue;
-    bool duplicate = false;
-    for (size_t i = 0; i < attachedCount; ++i) {
-      if (attached[i] == pin) {
-        duplicate = true;
-        break;
-      }
-    }
-    if (duplicate) continue;
-
-    attachInterruptArg(static_cast<uint8_t>(pin), &HalGPIO::signalInputWake, this, CHANGE);
-    attached[attachedCount++] = pin;
-
-#if FREEINK_DEVICE_X4PRO
-    // X4 Pro's three physical buttons and GT911 interrupt are active-low RTC
-    // GPIOs. EXT1 lets them wake automatic light sleep without changing their
-    // normal edge-triggered ISR configuration.
-    activeLowWakeMask |= (1ULL << static_cast<uint8_t>(pin));
-#endif
+    if (pin >= 0) activeLowWakeMask |= (1ULL << static_cast<uint8_t>(pin));
   }
-
-#if FREEINK_DEVICE_X4PRO && SOC_PM_SUPPORT_EXT1_WAKEUP
-  if (activeLowWakeMask != 0) {
-    const esp_err_t err = esp_sleep_enable_ext1_wakeup_io(activeLowWakeMask, ESP_EXT1_WAKEUP_ANY_LOW);
-    if (err != ESP_OK) {
-      LOG_ERR("GPIO", "Failed to arm input light-sleep wake: %d", static_cast<int>(err));
-    }
+  if (activeLowWakeMask == 0) return;
+  const esp_err_t err = esp_sleep_enable_ext1_wakeup_io(activeLowWakeMask, ESP_EXT1_WAKEUP_ANY_LOW);
+  if (err != ESP_OK) {
+    LOG_ERR("GPIO", "Failed to arm input light-sleep wake: %d", static_cast<int>(err));
   }
-#endif
 }
 #endif
 
@@ -232,19 +195,47 @@ void HalGPIO::begin() {
   }
 #endif
   inputMgr.begin();
-#if CROSSPOINT_EMULATED == 0 && CROSSDITO_INPUT_IDLE_WAIT
-  attachInputWakeInterrupts();
+  InputWake::begin();
+#if CROSSPOINT_EMULATED == 0 && FREEINK_DEVICE_X4PRO && SOC_PM_SUPPORT_EXT1_WAKEUP
+  armLightSleepInputWake();
 #endif
 }
 
+bool HalGPIO::waitForInput(const uint32_t timeoutMs) { return InputWake::wait(timeoutMs, inputMgr); }
+void HalGPIO::startButtonCapture() { InputWake::startCapture(); }
+void HalGPIO::stopButtonCapture() { InputWake::stopCapture(); }
+uint32_t HalGPIO::buttonSampleTime() const { return InputWake::capturing() ? buttonFrame.timestamp : millis(); }
+
+bool HalGPIO::hasPendingButtonInput() const { return InputWake::hasPendingButtons() || inputMgr.isDebouncePending(); }
+
+bool HalGPIO::prepareForDeepSleep() { return inputMgr.prepareForDeepSleep(); }
+
+bool HalGPIO::hasToggleSwitch() const { return inputMgr.hasToggleSwitch(); }
+
+bool HalGPIO::isToggleSwitchOn() const { return inputMgr.isToggleSwitchOn(); }
+
 void HalGPIO::update() {
-  inputMgr.update();
-  if (inputMgr.isDebouncePending()) {
-    // The SDK commits a state change after it remains stable for more than
-    // 5 ms. Re-poll before the low-power loop's next ~100 ms sample so short
-    // physical button presses are not discarded.
-    delay(BUTTON_DEBOUNCE_REPOLL_MS);
+  if (InputWake::capturing()) {
+#if CROSSINK_APP_CAP_TOUCH
+    // Touch remains owned by the main thread. Physical buttons come from the
+    // independent sampler; on C3 this also avoids a second ADC reader.
     inputMgr.update();
+#endif
+    buttonFrame = InputWake::takeFrame();
+    if (buttonFrame.pressed || buttonFrame.released) {
+      LOG_DBG("INPUT", "Buttons @%lu: state=%02x press=%02x release=%02x held=%lu",
+              static_cast<unsigned long>(buttonFrame.timestamp), buttonFrame.state, buttonFrame.pressed,
+              buttonFrame.released, static_cast<unsigned long>(buttonFrame.heldMs));
+    }
+  } else {
+    inputMgr.update();
+    if (inputMgr.isDebouncePending()) {
+      // The SDK commits a state change after it remains stable for more than
+      // 5 ms. Re-poll before the low-power loop's next ~100 ms sample so short
+      // physical button presses are not discarded.
+      delay(BUTTON_DEBOUNCE_REPOLL_MS);
+      inputMgr.update();
+    }
   }
 
   usbStateChanged = false;
@@ -260,39 +251,35 @@ void HalGPIO::update() {
   usbStateSampled = true;
 }
 
-void HalGPIO::waitForActivity(const unsigned long timeoutMs) {
-#if CROSSPOINT_EMULATED == 0 && CROSSDITO_INPUT_IDLE_WAIT
-  if (inputWakeSemaphore) {
-    xSemaphoreTake(inputWakeSemaphore, pdMS_TO_TICKS(timeoutMs));
-    return;
-  }
-#endif
-  delay(timeoutMs);
-}
-
-unsigned long HalGPIO::nextInputServiceDelayMs(const unsigned long maxDelayMs) const {
-  // The pinned upstream SDK does not expose input service deadlines (a CrossDiTo
-  // SDK extension), so bound the idle wait by live contact state only; the wake
-  // semaphore and the caller's heartbeat cap keep input latency bounded.
-  const bool contactActive = inputMgr.isTouchPressed() || inputMgr.getHeldTime() > 0;
-  return contactActive ? (maxDelayMs < 10 ? maxDelayMs : 10) : maxDelayMs;
-}
-
 bool HalGPIO::wasUsbStateChanged() const { return usbStateChanged; }
 
-bool HalGPIO::isPressed(uint8_t buttonIndex) const { return inputMgr.isPressed(buttonIndex); }
+bool HalGPIO::isPressed(uint8_t buttonIndex) const {
+  return InputWake::capturing() ? buttonFrame.state & (1u << buttonIndex) : inputMgr.isPressed(buttonIndex);
+}
 
-bool HalGPIO::wasPressed(uint8_t buttonIndex) const { return inputMgr.wasPressed(buttonIndex); }
+bool HalGPIO::wasPressed(uint8_t buttonIndex) const {
+  return InputWake::capturing() ? buttonFrame.pressed & (1u << buttonIndex) : inputMgr.wasPressed(buttonIndex);
+}
 
-bool HalGPIO::wasAnyPressed() const { return inputMgr.wasAnyPressed(); }
+bool HalGPIO::wasAnyPressed() const {
+  return InputWake::capturing() ? buttonFrame.pressed != 0 : inputMgr.wasAnyPressed();
+}
 
-bool HalGPIO::wasReleased(uint8_t buttonIndex) const { return inputMgr.wasReleased(buttonIndex); }
+bool HalGPIO::wasReleased(uint8_t buttonIndex) const {
+  return InputWake::capturing() ? buttonFrame.released & (1u << buttonIndex) : inputMgr.wasReleased(buttonIndex);
+}
 
-bool HalGPIO::wasAnyReleased() const { return inputMgr.wasAnyReleased(); }
+bool HalGPIO::wasAnyReleased() const {
+  return InputWake::capturing() ? buttonFrame.released != 0 : inputMgr.wasAnyReleased();
+}
 
-unsigned long HalGPIO::getHeldTime() const { return inputMgr.getHeldTime(); }
+unsigned long HalGPIO::getHeldTime() const {
+  return InputWake::capturing() ? buttonFrame.heldMs : inputMgr.getHeldTime();
+}
 
-unsigned long HalGPIO::getPowerButtonHeldTime() const { return inputMgr.getPowerButtonHeldTime(); }
+unsigned long HalGPIO::getPowerButtonHeldTime() const {
+  return InputWake::capturing() ? buttonFrame.powerHeldMs : inputMgr.getPowerButtonHeldTime();
+}
 
 #if CROSSINK_APP_CAP_TOUCH
 bool HalGPIO::hasTouch() const { return inputMgr.hasTouch(); }
@@ -363,7 +350,7 @@ bool HalGPIO::wasTouchActivity() const { return inputMgr.wasTouchActivity(); }
 #endif
 
 void HalGPIO::setSharedConfirmPowerShortPressEmitsPower(const bool enabled) {
-  InputManager::setSharedConfirmPowerShortPressEmitsPower(enabled);
+  InputWake::setSharedConfirmPowerShortPressEmitsPower(enabled);
 }
 
 bool HalGPIO::isXteinkDevice() const {
@@ -377,11 +364,10 @@ bool HalGPIO::isXteinkDevice() const {
 bool HalGPIO::hasEdgeSideButtons() const {
   return BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX3 ||
          BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4Pro ||
-         BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4Pro ||
          BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4Classic;
 }
 
-bool HalGPIO::verifyPowerButtonWakeup(const bool shortPressWakes) {
+bool HalGPIO::verifyPowerButtonWakeup(const bool shortPressWakes, const uint16_t longHoldMs) {
   // M5Paper v1.1 reaches setup after a normal wheel click has already been
   // released. Its hardware pull-ups make this ghost-wake debounce unnecessary.
   if (BoardConfig::isPaperMono() || BoardConfig::isM5PaperV11() || BoardConfig::ACTIVE.input.power < 0) {
@@ -396,7 +382,18 @@ bool HalGPIO::verifyPowerButtonWakeup(const bool shortPressWakes) {
     delay(1);
     inputMgr.update();
   }
-  return shortPressWakes || (heldAtFirstSample && inputMgr.isPowerButtonPhysicallyPressed());
+  if (shortPressWakes) return true;
+  if (!heldAtFirstSample || !inputMgr.isPowerButtonPhysicallyPressed()) return false;
+
+  // Deep sleep wakes as soon as the GPIO changes. Keep the panel and SD card
+  // asleep until the held press qualifies as a long Power gesture. millis()
+  // starts at reset, so time spent reaching this early boot check counts too.
+  while (millis() < longHoldMs) {
+    delay(1);
+    inputMgr.update();
+    if (!inputMgr.isPowerButtonPhysicallyPressed()) return false;
+  }
+  return true;
 }
 
 #if FREEINK_MCU_S3
@@ -449,21 +446,29 @@ bool HalGPIO::isUsbConnected() const {
     return digitalRead(BoardConfig::ACTIVE.usbDetect) == HIGH;
   }
 #if FREEINK_MCU_S3
-  // Without a VBUS pin, prefer native-USB host traffic, then use charging as a
-  // fallback for power-only adapters that do not emit USB frames. Charge
-  // termination at 100% can still report disconnected.
+#if !FREEINK_DEVICE_PICCO
+  // Native-USB host traffic is cheap to sample; charging is the fallback for
+  // power-only adapters on boards without input-rail telemetry.
   if (usbHostSofActive()) return true;
+#endif
   static const BatteryMonitor battery;
   static bool sampled = false;
-  static bool charging = false;
+  static bool powerPresent = false;
   static unsigned long lastSampleMs = 0;
   const unsigned long now = millis();
   if (!sampled || now - lastSampleMs >= 500) {
-    charging = battery.isCharging();
+#if FREEINK_DEVICE_PICCO
+    // Rate-limit shared-I2C charger reads, including when the battery is full.
+    bool known = false;
+    powerPresent = battery.isExternalPowerPresent(&known);
+    if (!known) powerPresent = usbHostSofActive() || battery.isCharging();
+#else
+    powerPresent = battery.isCharging();
+#endif
     lastSampleMs = now;
     sampled = true;
   }
-  return charging;
+  return powerPresent;
 #else
   return false;
 #endif
