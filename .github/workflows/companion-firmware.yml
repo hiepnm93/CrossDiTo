@@ -27,6 +27,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          # freeink-sdk provides the HAL libraries linked by platformio.ini.
+          submodules: true
 
       - uses: actions/setup-python@v6
         with:
