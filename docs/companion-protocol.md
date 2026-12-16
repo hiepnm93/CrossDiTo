@@ -21,12 +21,14 @@ Both sides MUST follow this document.
 | Android phone | Central | Client |
 
 The X4 Pro advertises while the **Phone Companion** screen is open
-(Home → Phone Companion). Leaving the screen stops BLE entirely.
+(Home → Phone Companion). Leaving the screen stops BLE, unless Bluetooth
+Page Turn (below) is on and a central is connected: then the link is kept so
+the central can turn pages once a book opens.
 
 It also advertises while a book is open when **Settings → Controls →
 Bluetooth Page Turn** is on (off by default). In that mode only
 `REMOTE_CONTROL` frames have a visible effect; BLE stops again when the book
-is closed or the device sleeps. A Windows client lives in
+is closed and nothing is connected, or when the device sleeps. A Windows client lives in
 `windows-companion/`.
 
 ## GATT layout

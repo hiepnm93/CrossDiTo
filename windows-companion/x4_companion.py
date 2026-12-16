@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import Callable
 
 APP_NAME = "CrossDiTo Companion for Windows"
-APP_VERSION = "0.2.1"
+APP_VERSION = "0.2.2"
 
 # ---------------------------------------------------------------------------
 # Companion protocol v1 (BLE) - mirror of android-companion CompanionProtocol.kt
@@ -267,6 +267,10 @@ def fetch_weather(city: str, http_get: Callable[[str], dict] = _http_get_json) -
 # ---------------------------------------------------------------------------
 
 
+RECONNECT_ATTEMPTS = 20
+RECONNECT_DELAY_S = 3.0
+
+
 class BleLink:
     """Thread-safe wrapper: call from the UI thread, callbacks arrive on the worker thread."""
 
@@ -277,6 +281,11 @@ class BleLink:
         self._thread.start()
         self._client = None
         self.address: str | None = None
+        # True from a successful connect until the user presses Disconnect;
+        # while set, a dropped link is retried (e.g. the reader restarts
+        # Bluetooth when a book opens).
+        self._want_connected = False
+        self._reconnecting = False
 
     def _submit(self, coro, done: Callable[[bool, str], None] | None = None):
         fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
@@ -299,6 +308,7 @@ class BleLink:
         self._submit(self._connect(saved_address), done)
 
     def disconnect(self, done: Callable[[bool, str], None] | None = None):
+        self._want_connected = False
         self._submit(self._disconnect(), done)
 
     def send_weather(self, data: WeatherData, done: Callable[[bool, str], None]):
@@ -361,6 +371,7 @@ class BleLink:
         if version != PROTOCOL_VERSION:
             await self._disconnect()
             raise RuntimeError(f"Reader speaks protocol v{version}, this app speaks v{PROTOCOL_VERSION}")
+        self._want_connected = True
         self._on_state("ready", f"Connected to {DEVICE_NAME} ({address}), last error: {STATUS_ERRORS.get(err, err)}")
         return address
 
@@ -382,7 +393,30 @@ class BleLink:
 
     def _on_disconnected(self, _client):
         self._client = None
-        self._on_state("disconnected", "Reader disconnected")
+        if self._want_connected and self.address and not self._reconnecting:
+            self._on_state("disconnected", "Reader disconnected, reconnecting...")
+            asyncio.run_coroutine_threadsafe(self._reconnect(self.address), self._loop)
+        else:
+            self._on_state("disconnected", "Reader disconnected")
+
+    async def _reconnect(self, address: str) -> None:
+        """Retry a dropped link until it is back, the user disconnects, or time runs out."""
+        self._reconnecting = True
+        try:
+            for attempt in range(1, RECONNECT_ATTEMPTS + 1):
+                await asyncio.sleep(RECONNECT_DELAY_S)
+                if not self._want_connected or self.connected:
+                    return
+                self._on_state("connecting", f"Reconnecting to the reader (try {attempt}/{RECONNECT_ATTEMPTS})...")
+                try:
+                    await self._connect(address)
+                    return
+                except Exception as exc:  # keep trying; report only the last failure
+                    last_error = str(exc) or exc.__class__.__name__
+            self._want_connected = False
+            self._on_state("error", f"Could not reconnect to the reader: {last_error}")
+        finally:
+            self._reconnecting = False
 
     def _on_status(self, _char, value: bytearray):
         try:

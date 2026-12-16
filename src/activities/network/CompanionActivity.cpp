@@ -55,6 +55,7 @@ void CompanionActivity::exitViaBack() {
 #include "CrossPointSettings.h"
 #include "companion/CompanionService.h"
 #include "companion/CompanionState.h"
+#include "companion/ReaderRemote.h"
 #include "components/themes/BaseTheme.h"
 
 namespace {
@@ -209,7 +210,12 @@ void CompanionActivity::onEnter() {
 }
 
 void CompanionActivity::onExit() {
-  companion::CompanionService::stop();
+  if (SETTINGS.bluetoothPageTurn && companion::CompanionState::getInstance().isConnected()) {
+    // Keep the phone or PC connected so it can turn pages once a book opens.
+    companion::adoptServiceForReader();
+  } else {
+    companion::CompanionService::stop();
+  }
   bleStarted_ = false;
   Activity::onExit();
 }

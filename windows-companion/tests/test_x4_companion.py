@@ -305,3 +305,91 @@ def test_describe_seen_devices_orders_by_signal():
     assert lines[1].strip().startswith("22:22:22:22:22:22")
     assert "(no name)" in lines[2]
     assert "no Bluetooth LE devices" in x4.describe_seen_devices([])
+
+
+class _FakeDevice:
+    def __init__(self, address, name):
+        self.address = address
+        self.name = name
+
+
+class _FakeAdv:
+    def __init__(self, name):
+        self.local_name = name
+        self.rssi = -50
+        self.service_uuids = []
+
+
+def _install_fake_bleak(monkeypatch, clients):
+    import types
+
+    class Scanner:
+        @staticmethod
+        async def discover(timeout, return_adv):
+            dev = _FakeDevice("AA:BB:CC:DD:EE:FF", x4.DEVICE_NAME)
+            return {dev.address: (dev, _FakeAdv(x4.DEVICE_NAME))}
+
+    class Client:
+        def __init__(self, target, disconnected_callback=None):
+            self.target = target
+            self.on_drop = disconnected_callback
+            self.is_connected = False
+            clients.append(self)
+
+        async def connect(self, timeout):
+            self.is_connected = True
+
+        async def disconnect(self):
+            self.is_connected = False
+
+        async def start_notify(self, uuid, cb):
+            pass
+
+        async def read_gatt_char(self, uuid):
+            return bytes([x4.PROTOCOL_VERSION, 1, 0])
+
+    fake = types.ModuleType("bleak")
+    fake.BleakScanner = Scanner
+    fake.BleakClient = Client
+    monkeypatch.setitem(sys.modules, "bleak", fake)
+
+
+def _wait(predicate, timeout=3.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_dropped_link_reconnects(monkeypatch):
+    clients = []
+    _install_fake_bleak(monkeypatch, clients)
+    monkeypatch.setattr(x4, "RECONNECT_DELAY_S", 0.01)
+    states = []
+    link = x4.BleLink(lambda st, msg: states.append(st))
+    results = []
+    link.connect(None, lambda ok, msg: results.append((ok, msg)))
+    assert _wait(lambda: results) and results[0][0]
+    # The reader restarts Bluetooth when a book opens.
+    clients[-1].is_connected = False
+    link._loop.call_soon_threadsafe(clients[-1].on_drop, clients[-1])
+    assert _wait(lambda: len(clients) == 2 and link.connected)
+    assert "connecting" in states
+
+
+def test_user_disconnect_does_not_reconnect(monkeypatch):
+    clients = []
+    _install_fake_bleak(monkeypatch, clients)
+    monkeypatch.setattr(x4, "RECONNECT_DELAY_S", 0.01)
+    link = x4.BleLink(lambda st, msg: None)
+    results = []
+    link.connect(None, lambda ok, msg: results.append(ok))
+    assert _wait(lambda: results)
+    done = []
+    link.disconnect(lambda ok, msg: done.append(ok))
+    assert _wait(lambda: done)
+    link._loop.call_soon_threadsafe(clients[-1].on_drop, clients[-1])
+    time.sleep(0.2)
+    assert len(clients) == 1 and not link.connected

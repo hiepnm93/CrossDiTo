@@ -18,6 +18,9 @@ bool startFailedForReader = false;
 void updateReaderRemote(bool enabled, bool inReader, bool locked) {
   CompanionState& state = CompanionState::getInstance();
   const bool wanted = enabled && inReader;
+  // Keep an owned service while a device is connected, so moving between the
+  // library and a book does not drop the phone or PC.
+  const bool keep = enabled && (inReader || state.isConnected());
 
   if (startedForReader && !CompanionService::isRunning()) {
     // Someone else stopped the service; forget ownership.
@@ -32,7 +35,7 @@ void updateReaderRemote(bool enabled, bool inReader, bool locked) {
       startFailedForReader = true;
       LOG_ERR("COMPANION", "Bluetooth page turner could not start BLE");
     }
-  } else if (!wanted && startedForReader) {
+  } else if (!keep && startedForReader) {
     CompanionService::stop();
     startedForReader = false;
     LOG_INF("COMPANION", "Bluetooth page turner off");
@@ -43,6 +46,13 @@ void updateReaderRemote(bool enabled, bool inReader, bool locked) {
   }
   if (!inReader || locked) {
     state.clearRemoteCommands();
+  }
+}
+
+void adoptServiceForReader() {
+  if (CompanionService::isRunning()) {
+    startedForReader = true;
+    LOG_INF("COMPANION", "Bluetooth page turner kept the connection");
   }
 }
 

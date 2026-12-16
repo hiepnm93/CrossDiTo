@@ -59,3 +59,6 @@ and run the USB client against a fake reader.
   turn on Settings > Controls > Bluetooth Page Turn, open a book, then press
   Connect here. Use the Previous/Next buttons on the Reader tab, or the
   arrow and Page Up/Page Down keys while the Reader tab is showing.
+- If the reader drops the link (for example older firmware restarts Bluetooth
+  when a book opens), the app keeps trying to reconnect for about four
+  minutes until you press Disconnect.
