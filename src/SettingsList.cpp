@@ -147,7 +147,8 @@ void forEachBaseSetting(SettingVisitor visitor, void* context) {
   add(SettingInfo::Toggle(StrId::STR_GUIDE_READING, &CrossPointSettings::guideReadingEnabled, "guideReadingEnabled",
                           StrId::STR_CAT_READER));
   add(SettingInfo::Enum(StrId::STR_INDEXING_METHOD, &CrossPointSettings::indexingMethod,
-                        {StrId::STR_INDEXING_INCREMENTAL, StrId::STR_INDEXING_FULL_SECTION}, "indexingMethod",
+                        {StrId::STR_INDEXING_INCREMENTAL, StrId::STR_INDEXING_FULL_SECTION, StrId::STR_INDEXING_FULL_BOOK},
+                        "indexingMethod",
                         StrId::STR_CAT_READER));
 
   // --- Controls ---

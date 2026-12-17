@@ -67,7 +67,7 @@ void normalizeBookValues(BookContext& b, const uint16_t* g) {
     v[Reader_imageRendering] = g[imageRendering];
     b.fallbackMask |= 1U << Reader_imageRendering;
   }
-  if (v[Reader_indexingMethod] >= 2) v[Reader_indexingMethod] = 1;
+  if (v[Reader_indexingMethod] >= 3) v[Reader_indexingMethod] = 1;
   constexpr ReaderField booleanFields[] = {
       Reader_publisherPageNumbers, Reader_embeddedStyle,         Reader_hyphenationEnabled,
       Reader_textAntiAliasing,     Reader_extraParagraphSpacing, Reader_forceParagraphIndents,

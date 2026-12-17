@@ -16,6 +16,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "BookLoadingFeedback.h"
 #include "BookPageEstimate.h"
@@ -418,6 +419,15 @@ class EpubReaderActivity final : public Activity {
   int preparedNextSpineIndex = -1;
   uint16_t preparedNextViewportWidth = 0;
   uint16_t preparedNextViewportHeight = 0;
+  // Full Book indexing state. One bit per spine item: set once its cache is
+  // known complete for fullBookSpecSignature, or once a background build gave
+  // up on it (the chapter is then built normally when opened). A bit vector of
+  // spineCount/8 bytes is allocated once per book and per layout spec; it is
+  // too small to justify a fixed-size stack or static array cap on spine count.
+  std::vector<bool> fullBookChecked;
+  uint32_t fullBookSpecSignature = 0;
+  unsigned long fullBookNextAttemptMs = 0;
+  bool fullBookComplete = false;
 
   bool renderContents(std::unique_ptr<Page> page, int fontId, int orientedMarginTop, int orientedMarginRight,
                       int orientedMarginBottom, int orientedMarginLeft, bool updatePanel);
@@ -434,6 +444,10 @@ class EpubReaderActivity final : public Activity {
   void clearFootnotePreviewState();
   void silentIndexNextChapterIfNeeded(uint16_t viewportWidth, uint16_t viewportHeight);
   void cancelSilentPrefetchForInput();
+  // Full Book: while the reader is idle, lay out one not-yet-cached chapter
+  // into the SD cache. Runs on the main loop with RenderLock held and yields
+  // to any button, touch or Bluetooth page-turn input.
+  void idleIndexFullBookIfNeeded();
   bool restoreCurrentPageBufferAfterSilentIndex();
   // Larger batches are reserved for non-interactive work such as sleep-page preparation.
   static constexpr int BUILD_PAGES_PER_CHUNK = 8;

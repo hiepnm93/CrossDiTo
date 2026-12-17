@@ -88,6 +88,8 @@
 #include "clippings/ClippingMatchTracker.h"
 #include "clippings/ClippingTextMatcher.h"
 #include "clippings/ClippingsManager.h"
+#include "companion/CompanionState.h"
+#include "companion/ReaderRemote.h"
 #include "components/UITheme.h"
 #if CROSSINK_APP_CAP_TOUCH
 #include "components/TouchHeaderBackButton.h"
@@ -3900,6 +3902,7 @@ void EpubReaderActivity::loop() {
     }
     checkpointReadingStatsWhenIdle();
     idlePrewarmNextPage();
+    idleIndexFullBookIfNeeded();
     return;
   }
 
@@ -6640,6 +6643,10 @@ void EpubReaderActivity::render(RenderLock&& lock) {
     EpubReaderActivity& reader;
     ~FlushStatsOnReturn() { reader.flushDeferredReadingStats(false); }
   } flushStats{*this};
+  // A chapter that runs out of layout heap while the Bluetooth page turner is
+  // on retries once with the radio paused. The radio comes back after this
+  // render returns, on every path.
+  companion::ScopedReaderRemoteMemoryPause radioPause;
 
 #if CROSSINK_SCALABLE_FONTS
   if (epub)
@@ -6793,7 +6800,8 @@ void EpubReaderActivity::render(RenderLock&& lock) {
             ESP.getFreeHeap(), ESP.getMaxAllocHeap());
     const int readerFontId = SETTINGS.getReaderFontId();
     const EpubRenderMode selectedRenderMode = normalizeRenderMode(SETTINGS.epubRenderMode);
-    const bool fullSectionIndexing = SETTINGS.indexingMethod == CrossPointSettings::INDEXING_FULL_SECTION;
+    const bool fullSectionIndexing = SETTINGS.indexingMethod == CrossPointSettings::INDEXING_FULL_SECTION ||
+                                     SETTINGS.indexingMethod == CrossPointSettings::INDEXING_FULL_BOOK;
     EpubRenderMode usedRenderMode = selectedRenderMode;
     const bool buildingFootnotePreview = !pendingFootnotePreviewAnchor.empty();
     bool loadedSection = false;
@@ -7033,7 +7041,16 @@ void EpubReaderActivity::render(RenderLock&& lock) {
                 static_cast<unsigned>(profile.renderMode));
         releaseReaderSdFontCachesForLowMemory(renderer, "ERS", "fallback section rebuild");
       };
-      const SectionBuildAttempt initialAttempt = buildWithFallback(buildProfileForRenderMode(selectedRenderMode));
+      SectionBuildAttempt initialAttempt = buildWithFallback(buildProfileForRenderMode(selectedRenderMode));
+      if (!initialAttempt.succeeded && initialAttempt.lowMemory && !buildCancelledForBack &&
+          radioPause.pause("chapter layout")) {
+        // NimBLE's host and controller were holding internal heap. Retry the
+        // reader's own render mode before any lighter fallback or restart.
+        LOG_ERR("ERS", "EPUB section layout aborted for low heap; retrying with Bluetooth paused (free=%u)",
+                ESP.getFreeHeap());
+        releaseReaderSdFontCachesForLowMemory(renderer, "ERS", "radio-paused section rebuild");
+        initialAttempt = buildWithFallback(buildProfileForRenderMode(selectedRenderMode));
+      }
       const bool canRestartInitialLayout = !buildingFootnotePreview && !pendingPercentJump && pendingAnchor.empty() &&
                                            pendingClippingIndex == UINT16_MAX && pendingParagraphIndex == UINT16_MAX;
       if (!initialAttempt.succeeded && initialAttempt.lowMemory && canRestartInitialLayout) {
@@ -7254,6 +7271,14 @@ void EpubReaderActivity::render(RenderLock&& lock) {
   // already loaded but not actively building; pages already available do no work here.
   const int requestedPageBeforeCatchUp = section->currentPage;
   if (!activeFootnotePreview && partialRebuildAbortedForLowMemory && section->pageCount > 0 &&
+      section->currentPage >= static_cast<int>(section->pageCount) && section->isPartial() &&
+      radioPause.pause("partial chapter layout")) {
+    // The earlier build stopped for low heap while the page turner held its
+    // memory. With the radio paused, let the catch-up below extend the chapter.
+    LOG_ERR("ERS", "Resuming low-memory partial build with Bluetooth paused (free=%u)", ESP.getFreeHeap());
+    partialRebuildAbortedForLowMemory = false;
+  }
+  if (!activeFootnotePreview && partialRebuildAbortedForLowMemory && section->pageCount > 0 &&
       section->currentPage >= static_cast<int>(section->pageCount)) {
     const bool shouldSilentRestartForPartialLowMemory =
         !lowMemoryPartialRestartAttempted && section->lastBuildLayoutAbortedForLowMemory() &&
@@ -7327,6 +7352,14 @@ void EpubReaderActivity::render(RenderLock&& lock) {
     releaseGrayscaleStripScratch();
     GfxRenderer::FrameBufferLoan loan(renderer);
     runBlockingCatchUp();
+    if (catchUpFailed && section->lastBuildLayoutAbortedForLowMemory() && section->pageCount > 0 &&
+        radioPause.pause("chapter catch-up")) {
+      LOG_ERR("ERS", "Blocking build stopped for low heap; retrying with Bluetooth paused (free=%u)",
+              ESP.getFreeHeap());
+      releaseReaderSdFontCachesForLowMemory(renderer, "ERS", "radio-paused catch-up");
+      catchUpFailed = false;
+      runBlockingCatchUp();
+    }
   }
   if (catchUpCancelled) {
     return;
@@ -7496,7 +7529,9 @@ void EpubReaderActivity::render(RenderLock&& lock) {
 }
 
 void EpubReaderActivity::silentIndexNextChapterIfNeeded(const uint16_t viewportWidth, const uint16_t viewportHeight) {
-  if (SETTINGS.indexingMethod != CrossPointSettings::INDEXING_FULL_SECTION || activeFootnotePreview || !epub ||
+  if ((SETTINGS.indexingMethod != CrossPointSettings::INDEXING_FULL_SECTION &&
+       SETTINGS.indexingMethod != CrossPointSettings::INDEXING_FULL_BOOK) ||
+      activeFootnotePreview || !epub ||
       !section || section->isBuilding() || section->isPartial() || section->pageCount == 0) {
     return;
   }
@@ -7672,6 +7707,146 @@ void EpubReaderActivity::cancelSilentPrefetchForInput() {
   if (silentPrefetchBuildActive.load(std::memory_order_relaxed) &&
       !silentPrefetchCancelRequested.exchange(true, std::memory_order_relaxed)) {
     LOG_DBG("ERS", "Reader input requested while silent next-chapter indexing is busy; cancelling prefetch");
+  }
+}
+
+namespace {
+// Full Book indexing waits for the reader to leave the page alone this long,
+// so ordinary page turns never wait behind a chapter build.
+constexpr unsigned long FULL_BOOK_IDLE_DELAY_MS = 3000UL;
+// After a low-heap skip, wait before checking the heap again.
+constexpr unsigned long FULL_BOOK_LOW_HEAP_RETRY_MS = 5000UL;
+
+// The build runs on the main loop, which cannot poll input while it works, so
+// look at the hardware wake latches and the Bluetooth page-turn queue directly.
+bool fullBookIndexInputPending(void* context) {
+#ifndef SIMULATOR
+  if (InputWake::hasPendingEdge() || InputWake::hasPendingButtons()) return true;
+#endif
+  const auto* input = static_cast<const MappedInputManager*>(context);
+  return input->hasPendingActivity() || companion::CompanionState::getInstance().hasRemoteCommand();
+}
+}  // namespace
+
+void EpubReaderActivity::idleIndexFullBookIfNeeded() {
+  if (SETTINGS.indexingMethod != CrossPointSettings::INDEXING_FULL_BOOK || fullBookComplete || !epub) return;
+  const unsigned long now = millis();
+  if (lastRenderCompleteMs == 0 || now - lastRenderCompleteMs < FULL_BOOK_IDLE_DELAY_MS) return;
+  if (fullBookNextAttemptMs != 0 && static_cast<long>(now - fullBookNextAttemptMs) < 0) return;
+  if (fullBookIndexInputPending(&mappedInput)) return;
+
+  RenderLock lock(*this, RenderLock::Mode::Try);
+  if (!lock.ownsLock()) return;
+  if (!section || section->isBuilding() || section->isPartial() || section->pageCount == 0 || activeFootnotePreview ||
+      automaticPageTurnActive || !backgroundBuildCanUsePageBuffer() || !renderer.hasFrameBuffer() ||
+      buildViewportWidth == 0 || buildViewportHeight == 0 ||
+      silentPrefetchBuildActive.load(std::memory_order_relaxed) ||
+      backgroundBuildYieldForInput.load(std::memory_order_relaxed)) {
+    return;
+  }
+
+  const int spineCount = epub->getSpineItemsCount();
+  if (currentSpineIndex < 0 || currentSpineIndex >= spineCount) return;
+  if (spineCount <= 1) {
+    fullBookComplete = true;
+    return;
+  }
+
+  const int readerFontId = SETTINGS.getReaderFontId();
+  const EpubRenderMode renderMode = normalizeRenderMode(SETTINGS.epubRenderMode);
+  const ReaderRenderSpec spec = readerRenderSpecForProfile(readerFontId, buildViewportWidth, buildViewportHeight,
+                                                           buildProfileForRenderMode(renderMode));
+  const uint32_t signature = readerRenderSpecSignature(spec);
+  if (signature != fullBookSpecSignature || fullBookChecked.size() != static_cast<size_t>(spineCount)) {
+    // A font, margin or other layout change makes every cache stale: rescan.
+    fullBookSpecSignature = signature;
+    fullBookChecked.assign(static_cast<size_t>(spineCount), false);
+  }
+  fullBookChecked[currentSpineIndex] = true;
+
+  // Read ahead first, then wrap to the chapters before the current one.
+  int candidate = -1;
+  for (int step = 1; step < spineCount; ++step) {
+    const int index = (currentSpineIndex + step) % spineCount;
+    if (!fullBookChecked[index]) {
+      candidate = index;
+      break;
+    }
+  }
+  if (candidate < 0) {
+    fullBookComplete = true;
+    LOG_INF("ERS", "Full Book indexing complete: %d chapters cached", spineCount);
+    return;
+  }
+
+  const char* cacheSuffix = sectionCacheSuffixForRenderMode(renderMode);
+  {
+    // One cheap SD probe per idle tick keeps the loop responsive while
+    // scanning a book whose chapters are already cached.
+    auto probe = makeUniqueNoThrow<Section>(epub, candidate, renderer, cacheSuffix);
+    if (!probe) return;
+    if (probe->loadSectionFile(spec) && !probe->isPartial()) {
+      fullBookChecked[candidate] = true;
+      return;
+    }
+  }
+
+  releaseGrayscaleStripScratch();
+  if (!MemoryBudget::hasHeapForOptionalEpubRebuild("ERS", "Full Book indexing", candidate)) {
+    // Not marked: try again later, for example after the page turner disconnects.
+    fullBookNextAttemptMs = millis() + FULL_BOOK_LOW_HEAP_RETRY_MS;
+    return;
+  }
+
+  auto builder = makeUniqueNoThrow<Section>(epub, candidate, renderer, cacheSuffix);
+  if (!builder) {
+    fullBookNextAttemptMs = millis() + FULL_BOOK_LOW_HEAP_RETRY_MS;
+    return;
+  }
+
+  LOG_DBG("ERS", "Full Book indexing chapter %d/%d (free=%u, maxAlloc=%u)", candidate + 1, spineCount,
+          ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+  const unsigned long startedAt = millis();
+  bool abortedForLowMemory = false;
+  bool cancelled = false;
+  SectionBuildOptions buildOptions;
+  buildOptions.shouldCancel = &fullBookIndexInputPending;
+  buildOptions.cancelContext = &mappedInput;
+  buildOptions.cancellationObserved = &cancelled;
+  bool built = false;
+  {
+    // The current page is already on the panel. Lend its framebuffer to the
+    // ZIP inflater, as silent next-chapter indexing does, then redraw it in RAM.
+    GfxRenderer::FrameBufferLoan loan(renderer);
+    built = builder->createSectionFile(spec, nullptr, nullptr, &abortedForLowMemory, buildOptions);
+  }
+  builder.reset();
+
+  if (!restoreCurrentPageBufferAfterSilentIndex()) {
+    // The panel still shows the page; repaint so later partial updates start
+    // from a correct buffer.
+    pageBufferStale.store(true, std::memory_order_relaxed);
+    requestUpdate();
+  }
+
+  if (cancelled) {
+    LOG_DBG("ERS", "Full Book indexing of chapter %d yielded to input", candidate + 1);
+    return;
+  }
+  // Built or not, move on: a chapter the background pass cannot lay out is
+  // built normally (with the Bluetooth retry) when the reader opens it.
+  fullBookChecked[candidate] = true;
+  if (built) {
+    chapterGroupEstimate.valid = false;
+    if (candidate == currentSpineIndex + 1) {
+      preparedNextSpineIndex = candidate;
+      preparedNextViewportWidth = buildViewportWidth;
+      preparedNextViewportHeight = buildViewportHeight;
+    }
+    LOG_INF("ERS", "Full Book indexed chapter %d/%d in %lums", candidate + 1, spineCount, millis() - startedAt);
+  } else {
+    LOG_ERR("ERS", "Full Book indexing skipped chapter %d/%d (%s)", candidate + 1, spineCount,
+            abortedForLowMemory ? "low heap" : "build failed");
   }
 }
 

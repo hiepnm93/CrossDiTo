@@ -392,7 +392,14 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     PAGE_TURN_GESTURE_COUNT
   };
 
-  enum INDEXING_METHOD { INDEXING_INCREMENTAL = 0, INDEXING_FULL_SECTION = 1, INDEXING_METHOD_COUNT };
+  // Full Book behaves like Full Section for the open chapter, and also lays out
+  // the book's other chapters into the SD cache while the reader is idle.
+  enum INDEXING_METHOD {
+    INDEXING_INCREMENTAL = 0,
+    INDEXING_FULL_SECTION = 1,
+    INDEXING_FULL_BOOK = 2,
+    INDEXING_METHOD_COUNT
+  };
   static uint8_t defaultIndexingMethod();
 
   enum TILT_PAGE_TURN { TILT_OFF = 0, TILT_ON = 1, TILT_PAGE_TURN_COUNT };

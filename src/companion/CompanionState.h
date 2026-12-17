@@ -104,6 +104,10 @@ class CompanionState {
   // Consumes one queued backward turn. Returns false when none is pending.
   bool takeRemotePrev() { return takeRemote(-1); }
 
+  // True while at least one queued turn is waiting. Non-consuming, so long
+  // background work can yield to a pending remote page turn.
+  bool hasRemoteCommand() const { return remotePending_.load() != 0; }
+
   // Drops queued turns (outside the reader, or while quick-locked), so taps
   // sent on another screen never flip pages later.
   void clearRemoteCommands() { remotePending_.store(0); }
