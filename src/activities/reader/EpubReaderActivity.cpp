@@ -7531,8 +7531,8 @@ void EpubReaderActivity::render(RenderLock&& lock) {
 void EpubReaderActivity::silentIndexNextChapterIfNeeded(const uint16_t viewportWidth, const uint16_t viewportHeight) {
   if ((SETTINGS.indexingMethod != CrossPointSettings::INDEXING_FULL_SECTION &&
        SETTINGS.indexingMethod != CrossPointSettings::INDEXING_FULL_BOOK) ||
-      activeFootnotePreview || !epub ||
-      !section || section->isBuilding() || section->isPartial() || section->pageCount == 0) {
+      activeFootnotePreview || !epub || !section || section->isBuilding() || section->isPartial() ||
+      section->pageCount == 0) {
     return;
   }
 

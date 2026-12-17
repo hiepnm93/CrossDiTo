@@ -41,8 +41,8 @@ bool pauseReaderRemoteForMemory(const char* reason) {
   pausedForMemory = true;
   resumePending = false;
   pausedAtMs = millis();
-  LOG_INF("COMPANION", "Bluetooth page turner paused for low memory (%s); free=%u maxAlloc=%u",
-          reason ? reason : "", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+  LOG_INF("COMPANION", "Bluetooth page turner paused for low memory (%s); free=%u maxAlloc=%u", reason ? reason : "",
+          ESP.getFreeHeap(), ESP.getMaxAllocHeap());
   return true;
 }
 

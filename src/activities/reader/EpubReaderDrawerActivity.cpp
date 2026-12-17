@@ -1839,7 +1839,8 @@ void EpubReaderDrawerActivity::activateRow(const RowId row) {
       showEnumOptions(row);
       return;
     case RowId::IndexingMethod:
-      draft.indexingMethod = static_cast<uint8_t>((draft.indexingMethod + 1) % CrossPointSettings::INDEXING_METHOD_COUNT);
+      draft.indexingMethod =
+          static_cast<uint8_t>((draft.indexingMethod + 1) % CrossPointSettings::INDEXING_METHOD_COUNT);
       markSettingChanged(ReaderSettingsChangeMask::Relayout);
       requestUpdate();
       return;
