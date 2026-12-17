@@ -7729,7 +7729,10 @@ bool fullBookIndexInputPending(void* context) {
 }  // namespace
 
 void EpubReaderActivity::idleIndexFullBookIfNeeded() {
-  if (SETTINGS.indexingMethod != CrossPointSettings::INDEXING_FULL_BOOK || fullBookComplete || !epub) return;
+  if (SETTINGS.indexingMethod != CrossPointSettings::INDEXING_FULL_BOOK || !epub) return;
+  // A finished book stays finished until another page render. Every layout
+  // change renders, so check the render spec again once after each one.
+  if (fullBookComplete && fullBookCompleteRenderMs == lastRenderCompleteMs) return;
   const unsigned long now = millis();
   if (lastRenderCompleteMs == 0 || now - lastRenderCompleteMs < FULL_BOOK_IDLE_DELAY_MS) return;
   if (fullBookNextAttemptMs != 0 && static_cast<long>(now - fullBookNextAttemptMs) < 0) return;
@@ -7749,6 +7752,7 @@ void EpubReaderActivity::idleIndexFullBookIfNeeded() {
   if (currentSpineIndex < 0 || currentSpineIndex >= spineCount) return;
   if (spineCount <= 1) {
     fullBookComplete = true;
+    fullBookCompleteRenderMs = lastRenderCompleteMs;
     return;
   }
 
@@ -7761,6 +7765,7 @@ void EpubReaderActivity::idleIndexFullBookIfNeeded() {
     // A font, margin or other layout change makes every cache stale: rescan.
     fullBookSpecSignature = signature;
     fullBookChecked.assign(static_cast<size_t>(spineCount), false);
+    fullBookComplete = false;
   }
   fullBookChecked[currentSpineIndex] = true;
 
@@ -7774,8 +7779,9 @@ void EpubReaderActivity::idleIndexFullBookIfNeeded() {
     }
   }
   if (candidate < 0) {
+    if (!fullBookComplete) LOG_INF("ERS", "Full Book indexing complete: %d chapters cached", spineCount);
     fullBookComplete = true;
-    LOG_INF("ERS", "Full Book indexing complete: %d chapters cached", spineCount);
+    fullBookCompleteRenderMs = lastRenderCompleteMs;
     return;
   }
 

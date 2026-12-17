@@ -428,6 +428,8 @@ class EpubReaderActivity final : public Activity {
   uint32_t fullBookSpecSignature = 0;
   unsigned long fullBookNextAttemptMs = 0;
   bool fullBookComplete = false;
+  // lastRenderCompleteMs when fullBookComplete was last confirmed.
+  unsigned long fullBookCompleteRenderMs = 0;
 
   bool renderContents(std::unique_ptr<Page> page, int fontId, int orientedMarginTop, int orientedMarginRight,
                       int orientedMarginBottom, int orientedMarginLeft, bool updatePanel);
